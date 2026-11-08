@@ -250,10 +250,20 @@ static inline uint ggml_top_k_f2ui(float x) {
 // RADIX SELECT v2 (Forge, 2026-12-04 — Qwen4's QSA indexer: k = 512 of 8k..65k pools, one row per decode step; the v1
 // select cost ~60-90 us a row on the M1 Max and Ultra alike: 4 full-row histogram passes with a 256-step serial bucket
 // scan each, then 2 full-row emit passes). v2: 11-bit digits with a PARALLEL bucket find; as soon as the bucket holding
-// the threshold fits the threadgroup list (<= TOPK_CAP), ONE more full-row pass writes every certain index and gathers
-// that bucket's members, and the remaining digits and the final emit run on the list alone. Same SET as v1: everything
-// above the k-th key, then keys equal to it fill the last slots (which equal keys, and the order, as before depend on
-// scheduling). Heavy ties (the bucket never fits) end on the full row exactly like v1.
+// the threshold fits the threadgroup list (<= TOPK_CAP), one more full-row pass (now a count + a write, see below) writes
+// every certain index and gathers that bucket's members, and the remaining digits and the final emit run on the list
+// alone. Same SET as v1: everything above the k-th key, then keys equal to it fill the last slots. Heavy ties (the bucket
+// never fits) end on the full row.
+//
+// DETERMINISTIC (Forge, 2026-12-05 — upstream #31084 made v1's ties deterministic; this is the same for v2): the emits
+// used to gather indices with atomic counters, so the order of every index and, with more tied keys than free slots, WHICH
+// tied keys were kept depended on the thread scheduling. Every emit is now a count pass + a write pass: each simdgroup
+// owns a contiguous run of the items (the lanes interleaved with stride 32, so the reads stay coalesced), the count pass
+// gives each simdgroup its base (an exclusive scan of the simdgroup counts) and the write pass ranks each step's hits
+// across the lanes, so every class is written in ascending column order. The selected set is unchanged, except that the
+// ties filling the last slots are now always the LOWEST indices (as upstream's v1). The output is byte-identical from run
+// to run: [above the listed bucket][the list's keys above the threshold][ties], each ascending (the heavy-tie path:
+// [above the threshold][ties]). The cost: the listed path reads the row once more (count, then write), no atomics.
 #define TOPK_D    11
 #define TOPK_NB   2048
 #define TOPK_CAP  4096
@@ -307,14 +317,52 @@ static inline void topk_find(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// the exclusive bases of the simdgroups' counts a and b, in simdgroup order (.x, .y), and their totals (.z, .w);
+// ws = 66 uints of threadgroup memory. Every thread of the threadgroup must call it.
+static inline uint4 topk_bases(
+        uint a,
+        uint b,
+        threadgroup uint * ws,
+        ushort sgitg,
+        ushort tiisg,
+        ushort nsg) {
+    const uint sa = simd_sum(a);
+    const uint sb = simd_sum(b);
+    if (tiisg == 0) {
+        ws[sgitg]      = sa;
+        ws[32 + sgitg] = sb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        const bool v  = tiisg < nsg;
+        const uint wa = v ? ws[tiisg]      : 0u;
+        const uint wb = v ? ws[32 + tiisg] : 0u;
+        const uint ea = simd_prefix_exclusive_sum(wa);
+        const uint eb = simd_prefix_exclusive_sum(wb);
+        const uint ta = simd_sum(wa);
+        const uint tb = simd_sum(wb);
+        if (v) {
+            ws[tiisg]      = ea;
+            ws[32 + tiisg] = eb;
+        }
+        if (tiisg == 0) {
+            ws[64] = ta;
+            ws[65] = tb;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    return uint4(ws[sgitg], ws[32 + sgitg], ws[64], ws[65]);
+}
+
 kernel void kernel_top_k_f32_i32(
         constant   ggml_metal_kargs_top_k & args,
         device const char * src0,
         device      int32_t * dst,
         threadgroup atomic_uint * histo [[threadgroup(0)]],   // TOPK_NB
         threadgroup        uint * cand  [[threadgroup(1)]],   // TOPK_CAP
-        threadgroup        uint * sgs   [[threadgroup(2)]],   // 32 simdgroup sums + 8 results
-        threadgroup atomic_uint * ctr   [[threadgroup(3)]],   // [0] emitted, [1] listed
+        threadgroup        uint * sgs   [[threadgroup(2)]],   // 32 simdgroup sums + 8 results + 66 simdgroup bases/totals
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]],
@@ -336,11 +384,7 @@ kernel void kernel_top_k_f32_i32(
     const uint nt  = ntg.x;
 
     threadgroup uint * res = sgs + 32;
-
-    if (tid == 0) {
-        atomic_store_explicit(&ctr[0], 0u, memory_order_relaxed);
-        atomic_store_explicit(&ctr[1], 0u, memory_order_relaxed);
-    }
+    threadgroup uint * ws  = sgs + 40;
 
     uint prefix = 0;      // the threshold key's fixed high bits
     uint hi     = 0;      // which bits are fixed
@@ -384,18 +428,46 @@ kernel void kernel_top_k_f32_i32(
         }
     }
 
+    // this simdgroup's contiguous run of the row
+    const uint rchunk = (ncols + nsg - 1)/nsg;
+    const uint rlo    = min(uint(sgitg)*rchunk, ncols);
+    const uint rhi    = min(rlo + rchunk, ncols);
+
     if (listed) {
-        // one more full-row pass: everything above the bucket is in; the bucket's members go to the list
-        for (uint i = tid; i < ncols; i += nt) {
+        // one more full-row pass, as a count + a write: everything above the bucket is in (dst), the bucket's members go
+        // to the list, both in ascending column order
+        uint n_gt = 0;
+        uint n_eq = 0;
+        for (uint i = rlo + tiisg; i < rhi; i += 32) {
             const uint kh = ggml_top_k_f2ui(src0_row[i]) & hi;
-            if (kh > prefix) {
-                dst_row[atomic_fetch_add_explicit(&ctr[0], 1u, memory_order_relaxed)] = (int32_t) i;
-            } else if (kh == prefix) {
-                cand[atomic_fetch_add_explicit(&ctr[1], 1u, memory_order_relaxed)] = i;
+            n_gt += kh >  prefix ? 1u : 0u;
+            n_eq += kh == prefix ? 1u : 0u;
+        }
+        const uint4 rb = topk_bases(n_gt, n_eq, ws, sgitg, tiisg, nsg);
+
+        uint oa = rb.x;   // this simdgroup's next dst slot
+        uint ob = rb.y;   // and its next list slot
+        for (uint i0 = rlo; i0 < rhi; i0 += 32) {
+            const uint i  = i0 + tiisg;
+            const bool ok = i < rhi;
+            const uint kh = ok ? (ggml_top_k_f2ui(src0_row[i]) & hi) : 0u;
+            const uint pa = (ok && kh >  prefix) ? 1u : 0u;
+            const uint pb = (ok && kh == prefix) ? 1u : 0u;
+            const uint xa = simd_prefix_exclusive_sum(pa);
+            const uint xb = simd_prefix_exclusive_sum(pb);
+            if (pa) {
+                dst_row[oa + xa] = (int32_t) i;
             }
+            if (pb) {
+                cand[ob + xb] = i;
+            }
+            oa += simd_sum(pa);
+            ob += simd_sum(pb);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint ncand = atomic_load_explicit(&ctr[1], memory_order_relaxed);
+
+        const uint n_above = rb.z;   // top_k - need: the indices above the bucket, already in dst
+        const uint ncand   = rb.w;   // the bucket's count (<= TOPK_CAP)
 
         // the remaining digits on the list alone
         while (shift > 0) {
@@ -427,41 +499,74 @@ kernel void kernel_top_k_f32_i32(
             need   -= above;
         }
 
-        // the threshold is exact: the list's keys above it, then the ties fill the last slots
-        for (uint c = tid; c < ncand; c += nt) {
-            const uint i = cand[c];
-            if (ggml_top_k_f2ui(src0_row[i]) > prefix) {
-                dst_row[atomic_fetch_add_explicit(&ctr[0], 1u, memory_order_relaxed)] = (int32_t) i;
-            }
+        // the threshold is exact: the list's keys above it, then the ties fill the last slots, lowest indices first (the
+        // list is in ascending column order)
+        const uint cchunk = (ncand + nsg - 1)/nsg;
+        const uint clo    = min(uint(sgitg)*cchunk, ncand);
+        const uint chi    = min(clo + cchunk, ncand);
+
+        uint ca = 0;
+        uint ct = 0;
+        for (uint c = clo + tiisg; c < chi; c += 32) {
+            const uint key = ggml_top_k_f2ui(src0_row[cand[c]]);
+            ca += key >  prefix ? 1u : 0u;
+            ct += key == prefix ? 1u : 0u;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint c = tid; c < ncand; c += nt) {
-            const uint i = cand[c];
-            if (ggml_top_k_f2ui(src0_row[i]) == prefix) {
-                const uint pos = atomic_fetch_add_explicit(&ctr[0], 1u, memory_order_relaxed);
-                if (pos < top_k) {
-                    dst_row[pos] = (int32_t) i;
-                }
+        const uint4 cb = topk_bases(ca, ct, ws, sgitg, tiisg, nsg);
+
+        uint oa2 = n_above + cb.x;          // the list's keys above the threshold
+        uint ot2 = n_above + cb.z + cb.y;   // the ties, kept while < top_k
+        for (uint c0 = clo; c0 < chi; c0 += 32) {
+            const uint c   = c0 + tiisg;
+            const bool ok  = c < chi;
+            const uint i   = ok ? cand[c] : 0u;
+            const uint key = ok ? ggml_top_k_f2ui(src0_row[i]) : 0u;
+            const uint pa  = (ok && key >  prefix) ? 1u : 0u;
+            const uint pt  = (ok && key == prefix) ? 1u : 0u;
+            const uint xa  = simd_prefix_exclusive_sum(pa);
+            const uint xt  = simd_prefix_exclusive_sum(pt);
+            if (pa) {
+                dst_row[oa2 + xa] = (int32_t) i;
             }
+            if (pt && ot2 + xt < top_k) {
+                dst_row[ot2 + xt] = (int32_t) i;
+            }
+            oa2 += simd_sum(pa);
+            ot2 += simd_sum(pt);
         }
         return;
     }
 
-    // heavy ties (the bucket never fit): the threshold is exact after every digit; finish on the full row as v1 did
+    // heavy ties (the bucket never fit): the threshold is exact after every digit; the same count + write on the full row
     const uint threshold = prefix;
-    for (uint i = tid; i < ncols; i += nt) {
-        if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
-            dst_row[atomic_fetch_add_explicit(&ctr[0], 1u, memory_order_relaxed)] = (int32_t) i;
-        }
+
+    uint n_gt = 0;
+    uint n_eq = 0;
+    for (uint i = rlo + tiisg; i < rhi; i += 32) {
+        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        n_gt += key >  threshold ? 1u : 0u;
+        n_eq += key == threshold ? 1u : 0u;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < ncols; i += nt) {
-        if (ggml_top_k_f2ui(src0_row[i]) == threshold) {
-            const uint pos = atomic_fetch_add_explicit(&ctr[0], 1u, memory_order_relaxed);
-            if (pos < top_k) {
-                dst_row[pos] = (int32_t) i;
-            }
+    const uint4 rb = topk_bases(n_gt, n_eq, ws, sgitg, tiisg, nsg);
+
+    uint oa = rb.x;          // above the threshold
+    uint ot = rb.z + rb.y;   // the ties, kept while < top_k
+    for (uint i0 = rlo; i0 < rhi; i0 += 32) {
+        const uint i   = i0 + tiisg;
+        const bool ok  = i < rhi;
+        const uint key = ok ? ggml_top_k_f2ui(src0_row[i]) : 0u;
+        const uint pa  = (ok && key >  threshold) ? 1u : 0u;
+        const uint pt  = (ok && key == threshold) ? 1u : 0u;
+        const uint xa  = simd_prefix_exclusive_sum(pa);
+        const uint xt  = simd_prefix_exclusive_sum(pt);
+        if (pa) {
+            dst_row[oa + xa] = (int32_t) i;
         }
+        if (pt && ot + xt < top_k) {
+            dst_row[ot + xt] = (int32_t) i;
+        }
+        oa += simd_sum(pa);
+        ot += simd_sum(pt);
     }
 }
 
@@ -473,7 +578,6 @@ kernel void kernel_top_k_f32_i32_v1(
         threadgroup atomic_uint * histo     [[threadgroup(0)]],
         threadgroup        uint * sh_bucket [[threadgroup(1)]],
         threadgroup        uint * sh_above  [[threadgroup(2)]],
-        threadgroup atomic_uint * out_count [[threadgroup(3)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -511,20 +615,32 @@ kernel void kernel_top_k_f32_i32_v1(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // top-down scan for the bucket holding the k-th value
-        if (tid == 0) {
-            uint acc = 0;
-            uint b   = 0;
-            for (int bb = 255; bb >= 0; --bb) {
-                const uint c = atomic_load_explicit(&histo[bb], memory_order_relaxed);
-                if (acc + c >= desired) {
-                    b = uint(bb);
-                    break;
-                }
-                acc += c;
+        // top-down scan for the bucket holding the k-th value: each lane of the first
+        // simdgroup sums 8 bins, the lane whose range reaches desired scans its own bins
+        if (tid < 32) {
+            const uint top = 255 - 8*tid;
+
+            uint c[8];
+            uint sum = 0;
+            for (uint j = 0; j < 8; ++j) {
+                c[j] = atomic_load_explicit(&histo[top - j], memory_order_relaxed);
+                sum += c[j];
             }
-            *sh_bucket = b;
-            *sh_above  = acc;
+            uint acc = simd_prefix_exclusive_sum(sum);
+
+            const simd_vote::vote_t hit = simd_vote::vote_t(simd_ballot(acc + sum >= desired));
+            if (tid == (uint) ctz(hit)) {
+                uint b = top;
+                for (uint j = 0; j < 8; ++j) {
+                    if (acc + c[j] >= desired) {
+                        b = top - j;
+                        break;
+                    }
+                    acc += c[j];
+                }
+                *sh_bucket = b;
+                *sh_above  = acc;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -535,28 +651,101 @@ kernel void kernel_top_k_f32_i32_v1(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid == 0) {
-        atomic_store_explicit(out_count, 0u, memory_order_relaxed);
+    // deterministic compaction: rank the kept elements by column order, so the
+    // result does not depend on the thread scheduling
+    const uint threshold = prefix;
+
+    // each warp scans a contiguous chunk of the row, and the lanes of the warp
+    // interleave within the chunk with stride 32 to keep the accesses coalesced
+    const uint lane  = tid & 31u;
+    const uint wg    = tid >> 5u;
+    const uint nw    = ntg_x >> 5u;
+    const uint wlo   = wg*((ncols + nw - 1) / nw);
+    const uint whi   = MIN(wlo + (ncols + nw - 1) / nw, ncols);
+    const uint wlen  = wlo < whi ? whi - wlo : 0;
+    const uint nstep = (wlen + 31) >> 5;
+
+    uint ca = 0; // elements above the threshold in this lane's substream
+    uint ct = 0; // elements tied with the threshold in this lane's substream
+    for (uint i = wlo + lane; i < whi; i += 32u) {
+        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        ca += (key >  threshold) ? 1u : 0u;
+        ct += (key == threshold) ? 1u : 0u;
+    }
+
+    // per-warp totals into the now unused histogram, so that the first warp can
+    // compute the exclusive base of each warp with a scan across its lanes
+    const uint wca = simd_sum(ca);
+    const uint wct = simd_sum(ct);
+    if (lane == 0) {
+        atomic_store_explicit(&histo[wg],      wca, memory_order_relaxed);
+        atomic_store_explicit(&histo[32 + wg], wct, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // emit everything above the threshold, then fill the rest from ties
-    const uint threshold = prefix;
-
-    for (uint i = tid; i < ncols; i += ntg_x) {
-        if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
-            const uint pos = atomic_fetch_add_explicit(out_count, 1u, memory_order_relaxed);
-            dst_row[pos] = (int32_t) i;
+    if (tid < 32) {
+        const bool valid = tid < nw;
+        const uint sa = valid ? atomic_load_explicit(&histo[tid],      memory_order_relaxed) : 0u;
+        const uint st = valid ? atomic_load_explicit(&histo[32 + tid], memory_order_relaxed) : 0u;
+        const uint ea = simd_prefix_exclusive_sum(sa);
+        const uint et = simd_prefix_exclusive_sum(st);
+        if (valid) {
+            atomic_store_explicit(&histo[tid],      ea, memory_order_relaxed);
+            atomic_store_explicit(&histo[32 + tid], et, memory_order_relaxed);
+        }
+        const uint ta = simd_sum(sa);
+        const uint tt = simd_sum(st);
+        if (tid == 0) {
+            *sh_bucket = ta; // total above the threshold
+            *sh_above  = tt; // total tied with the threshold
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = tid; i < ncols; i += ntg_x) {
-        if (ggml_top_k_f2ui(src0_row[i]) == threshold) {
-            const uint pos = atomic_fetch_add_explicit(out_count, 1u, memory_order_relaxed);
-            if (pos < top_k) {
+    const uint above_total = *sh_bucket;
+    const uint tie_total   = *sh_above;
+    const uint base_wa = atomic_load_explicit(&histo[wg],      memory_order_relaxed);
+    const uint base_wt = above_total + atomic_load_explicit(&histo[32 + wg], memory_order_relaxed);
+
+    // the lanes write their kept elements at lane-major ranks, which does not
+    // depend on the thread scheduling. with more tied candidates than remaining
+    // slots, the ties are instead ranked in column order with a per-step
+    // cross-lane scan, so that the lowest tied indices are the ones kept
+    const uint excl_a = simd_prefix_exclusive_sum(ca);
+    const uint excl_t = simd_prefix_exclusive_sum(ct);
+
+    if (tie_total <= top_k - above_total) {
+        uint na = 0;
+        uint nt = 0;
+        for (uint i = wlo + lane; i < whi; i += 32u) {
+            const uint key = ggml_top_k_f2ui(src0_row[i]);
+            if (key > threshold) {
+                dst_row[base_wa + excl_a + na] = (int32_t) i;
+                ++na;
+            } else if (key == threshold) {
+                dst_row[base_wt + excl_t + nt] = (int32_t) i;
+                ++nt;
+            }
+        }
+    } else {
+        uint na = 0;
+        for (uint i = wlo + lane; i < whi; i += 32u) {
+            if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
+                dst_row[base_wa + excl_a + na] = (int32_t) i;
+                ++na;
+            }
+        }
+
+        uint tt = 0; // tied elements in the earlier steps of this warp
+        for (uint s = 0; s < nstep; ++s) {
+            const uint i   = wlo + 32u*s + lane;
+            const bool ok  = i < whi;
+            const bool t   = ok && ggml_top_k_f2ui(src0_row[i]) == threshold;
+            const uint pos = base_wt + tt + simd_prefix_exclusive_sum((uint) t);
+            if (t && pos < top_k) {
                 dst_row[pos] = (int32_t) i;
             }
+            tt += simd_sum((uint) t);
         }
     }
 }

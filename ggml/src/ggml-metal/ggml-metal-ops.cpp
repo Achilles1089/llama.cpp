@@ -6489,12 +6489,12 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
         /*.top_k =*/ (int32_t) op->ne[0],
     };
 
-    // shared memory (radix select v2, kernels/argsort.metal TOPK_*): the 2048-bin histogram, the 4096-entry candidate
-    // list, 32 simdgroup sums + 8 results, 2 counters
+    // shared memory: v1 (upstream #31084, deterministic) = the 256-bin histogram + the bucket/above scalars; radix select v2
+    // (kernels/argsort.metal TOPK_*, deterministic since #31084's port) = the 2048-bin histogram, the 4096-entry candidate
+    // list, 32 simdgroup sums + 8 results + 66 simdgroup bases/totals (no output counters: neither kernel has atomic emits)
     const size_t smem_histo  = GGML_PAD((topk_v1 ?  256 : 2048)*sizeof(uint32_t), 16);
     const size_t smem_bucket = GGML_PAD((topk_v1 ?    1 : 4096)*sizeof(uint32_t), 16);
-    const size_t smem_above  = GGML_PAD((topk_v1 ?    1 :   40)*sizeof(uint32_t), 16);
-    const size_t smem_out    = GGML_PAD((topk_v1 ?    1 :    2)*sizeof(uint32_t), 16);
+    const size_t smem_above  = GGML_PAD((topk_v1 ?    1 :  112)*sizeof(uint32_t), 16);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -6504,7 +6504,6 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_histo,  0);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_bucket, 1);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_above,  2);
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_out,    3);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
 }
