@@ -48,7 +48,14 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    // GGML_METAL_MMID_MIN (Forge, 2026-12-04, the kernel campaign): the fewest tokens that take the matrix-matrix
+    // expert kernel (default 32 = upstream); under it every (token, expert) pair runs its own mat-vec
+    static int64_t mm_min = -1;
+    if (mm_min < 0) {
+        const char * e = getenv("GGML_METAL_MMID_MIN");
+        mm_min = (e && atoll(e) > 0) ? atoll(e) : 32;
+    }
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= mm_min;
 }
 
 // the most src1 rows of the few-row MMA kernels
