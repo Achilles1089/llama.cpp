@@ -916,6 +916,20 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
     res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
 
+    // GGML_METAL_MMA_NSG / GGML_METAL_MMA_NT (Forge, 2026-12-04, tuning only): force the simdgroups per threadgroup and
+    // the src0 tiles per threadgroup — the constants above were set on an M3 Ultra; the M1 Max has 32 cores
+    static const int env_nsg = [] { const char * e = getenv("GGML_METAL_MMA_NSG"); return e ? atoi(e) : 0; }();
+    static const int env_nt  = [] { const char * e = getenv("GGML_METAL_MMA_NT");  return e ? atoi(e) : 0; }();
+    if (env_nsg > 0) {
+        res.nsg = ggml_metal_halve_to_limit(env_nsg, n_steps);
+    }
+    if (env_nt == 1 || env_nt == 2 || env_nt == 4) {
+        res.nt = env_nt;
+    }
+    while (res.nt > 1 && ggml_metal_mul_mv_mma_smem(res.nsg, res.nt, res.rt) > 32768) {
+        res.nt /= 2;
+    }
+
     return res;
 }
 
