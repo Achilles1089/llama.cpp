@@ -497,7 +497,9 @@ static int ggml_metal_prof_on(void) {
 }
 
 static bool ggml_metal_prof_named(const struct ggml_tensor * t) {
-    return t->name[0] != '\0' && strstr(t->name, " (") == NULL;
+    // ggml's own auto-names ("node_12", "leaf_3") are not names: they fold into the next real one (the 1024-name cap)
+    return t->name[0] != '\0' && strstr(t->name, " (") == NULL && strncmp(t->name, "node_", 5) != 0
+        && strncmp(t->name, "leaf_", 5) != 0;
 }
 
 static void ggml_metal_prof_add(const char * name, double t, int nodes) {
@@ -541,10 +543,16 @@ static void ggml_metal_prof_dump(void) {
 }
 
 static bool ggml_metal_prof_decode(const struct ggml_cgraph * gf) {
-    // a ONE-token graph: llama's input embedding ("inp_embd") has ne[1] == n_tokens; no such node → profile it
+    // a decode step of exactly GGML_METAL_PROF_NTOK tokens (default 1; 16 = a full swarm step): llama's input embedding
+    // ("inp_embd") has ne[1] == n_tokens, so prompt reads and part-full steps never mix in; no such node → profile it
+    static long ntok = -1;
+    if (ntok < 0) {
+        const char * e = getenv("GGML_METAL_PROF_NTOK");
+        ntok = (e && atol(e) > 0) ? atol(e) : 1;
+    }
     for (int i = 0; i < gf->n_nodes && i < 256; ++i) {
         if (strcmp(gf->nodes[i]->name, "inp_embd") == 0) {
-            return gf->nodes[i]->ne[1] == 1;
+            return gf->nodes[i]->ne[1] == ntok;
         }
     }
     return true;
