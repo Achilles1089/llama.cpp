@@ -337,13 +337,25 @@ std::vector<server_prompt_disk_entry> server_prompt_cache_disk::evict_locked(con
             }
         }
     }
-    // the budget and the floor: the least recently used first, never the reserved slot's chat
+    // the budget and the floor: the least recently used first, never the reserved slot's chat.
+    // FREEING: the victims' files are removed only after this returns, so the floor test counts the bytes of every
+    // victim picked so far as free already. Without it free_bytes() never rose inside the loop, and ONE write that left
+    // the disk under the floor evicted EVERY evictable state (2026-12-04, found in review: the Qwen4 tier at a 40 GiB
+    // floor with 56 GiB free, one ~18 GiB 1M-chat state away from an empty tier; the 27B's 100 GiB floor would have
+    // emptied its whole tier at its startup scan).
+    size_t freeing = 0;
+    for (const auto & v : victims) {
+        freeing += v.bytes;
+    }
     auto over = [&]() {
         if (params.max_bytes > 0 && total_bytes_locked() > params.max_bytes) {
             return "budget";
         }
-        if (params.free_min_bytes > 0 && free_bytes() < params.free_min_bytes) {
-            return "free-floor";
+        if (params.free_min_bytes > 0) {
+            const size_t fb = free_bytes();
+            if (fb != SIZE_MAX && fb + freeing < params.free_min_bytes) {
+                return "free-floor";
+            }
         }
         return (const char *) nullptr;
     };
@@ -362,6 +374,7 @@ std::vector<server_prompt_disk_entry> server_prompt_cache_disk::evict_locked(con
             break;
         }
         victim->why = why;
+        freeing += victim->bytes;
         victims.push_back(std::move(*victim));
         entries.erase(victim);
     }
