@@ -35,6 +35,40 @@ kernel void kernel_cpy_t_t(
     }
 }
 
+// THE WIDE-ROW COPY (Forge, 2026-12-04, the Qwen4 kernel campaign): a same-shape copy whose rows are contiguous on both
+// sides — the recurrent state's 2 MB rows — moved in 4-wide vectors, 4 per thread, the row's base computed ONCE. The
+// generic kernel above divides 64-bit indices for every element: 17 GB/s on the M1 Max for 16 such rows.
+// grid: x = chunks of a row (ntg.x*4 vectors each), y = i01, z = i02 + i03*ne02
+template<typename T4>
+kernel void kernel_cpy_vec4(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    const int64_t i01 = tgpig.y;
+    const int64_t i02 = tgpig.z % args.ne02;
+    const int64_t i03 = tgpig.z / args.ne02;
+
+    device const T4 * s = (device const T4 *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device       T4 * d = (device       T4 *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+
+    const int64_t n4  = args.ne00/4;
+    const int64_t per = (int64_t) ntg.x*4;
+    const int64_t i0  = (int64_t) tgpig.x*per;
+    const int64_t i1  = min(i0 + per, n4);
+
+    for (int64_t i = i0 + tiitg; i < i1; i += ntg.x) {
+        d[i] = s[i];
+    }
+}
+
+typedef decltype(kernel_cpy_vec4<float4>) kernel_cpy_vec4_t;
+
+template [[host_name("kernel_cpy_vec4_f32")]] kernel kernel_cpy_vec4_t kernel_cpy_vec4<float4>;
+template [[host_name("kernel_cpy_vec4_f16")]] kernel kernel_cpy_vec4_t kernel_cpy_vec4<half4>;
+
 typedef decltype(kernel_cpy_t_t<float, float>) kernel_cpy_t;
 
 template [[host_name("kernel_cpy_f32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<float,   float>;
@@ -319,6 +353,36 @@ kernel void kernel_get_rows_f(
         pdst[ind] = psrc[ind];
 
         break;
+    }
+}
+
+// THE WIDE-ROW GATHER (Forge, 2026-12-04): get_rows of f32 rows that are wide and contiguous (the recurrent state out of
+// its cache) in 4-wide vectors, 4 per thread; the index is read once per thread. Same grid as kernel_get_rows_f.
+kernel void kernel_get_rows_vec4_f32(
+        constant ggml_metal_kargs_get_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg [[threads_per_threadgroup]]) {
+    const int32_t iw0 = tgpig.x/args.ne10;
+    const int32_t i10 = tgpig.x%args.ne10;
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+
+    device const float4 * s = (device const float4 *) ((const device char *) src0 + i12*args.nb03 + i11*args.nb02 + r*args.nb01);
+    device       float4 * d = (device       float4 *) ((      device char *)  dst + i12*args.nb3  + i11*args.nb2  + i10*args.nb1);
+
+    const int32_t n4  = args.ne00/4;
+    const int32_t per = ntg.x*4;
+    const int32_t i0  = iw0*per;
+    const int32_t i1  = min(i0 + per, n4);
+
+    for (int32_t i = i0 + tiitg; i < i1; i += ntg.x) {
+        d[i] = s[i];
     }
 }
 

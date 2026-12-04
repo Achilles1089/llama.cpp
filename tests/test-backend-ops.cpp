@@ -12080,6 +12080,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
+    // THE WIDE-ROW COPY (2026-12-04): rows >= 1024 wide, contiguous and 16-byte aligned take kernel_cpy_vec4 /
+    // kernel_get_rows_vec4_f32 — the boundary width, a tail past a whole chunk, f16, more dims, batched gathers, views;
+    // an offset column (misaligned) and an odd width take the old kernels
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {1024, 7, 1, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {1028, 3, 1, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {4100, 2, 1, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {4096, 3, 2, 2}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {2048, 5, 1, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {1026, 3, 1, 1}));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {4096, 4, 2, 1}, true));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1024, 6, 4));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 4100, 5, 3));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 4096, 5, 3, 2, 2));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 524288, 3, 2));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 4096, 5, 3, 1, 1, false, false, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, true, true));
@@ -12177,6 +12192,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // QWEN4_SWARM (bench only, 2026-12-04, the kernel campaign): the M1 Max swarm's hot shapes — the GDN update (16 key
+    // heads, 32 value heads, a 128-wide state) and the Q6_K experts (256, 8 used; gate or up 2048→512, merged gate|up
+    // 2048→1024, down 512→2048) — at 1 token (one agent) and 16 (a full swarm step)
+    for (int64_t ns : {1, 16}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1, ns, 2));
+    }
+    // QWEN4_SWARM: the recurrent state's copies — a 2 MB row per sequence (128 x 128 x 32 f32), the gather out of the
+    // cache and the copy back into it, at 1 and 16 sequences
+    for (int64_t ns : {1, 16}) {
+        test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {524288, ns, 1, 1}));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 524288, (int) ns + 1, (int) ns));
+    }
+    for (int64_t n : {1, 16}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 1024, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+    }
 
     // RAVEN_MM (bench only): Qwen3.8-27B Q8_0 weight shapes (m = rows out, k = in) at 1..8 activation rows (decode + verify)
     for (auto [m, k] : { std::pair<int64_t, int64_t>{17408, 5120}, {5120, 17408}, {16384, 5120}, {6144, 5120}, {5120, 6144} }) {

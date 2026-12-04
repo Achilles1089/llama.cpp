@@ -1215,6 +1215,23 @@ int ggml_metal_op_cumsum(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// THE WIDE-ROW COPY (Forge, 2026-12-04, the Qwen4 kernel campaign): a copy or a gather whose rows are wide (>= 1024
+// elements), contiguous on both sides and 16-byte aligned moves in 4-wide vectors (kernel_cpy_vec4 /
+// kernel_get_rows_vec4_f32) — the recurrent state's 2 MB rows ran at 17 GB/s (copy) and 129 GB/s (gather) on the M1 Max
+// through the per-element kernels. Bit for bit the same bytes. GGML_METAL_WIDE_COPY=0 turns it off.
+static bool ggml_metal_wide_copy_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char * e = getenv("GGML_METAL_WIDE_COPY");
+        on = (e && atoi(e) == 0) ? 0 : 1;
+    }
+    return on == 1;
+}
+
+static bool ggml_metal_aligned16(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, size_t o1, size_t o2) {
+    return a % 16 == 0 && b % 16 == 0 && c % 16 == 0 && d % 16 == 0 && e % 16 == 0 && f % 16 == 0 && o1 % 16 == 0 && o2 % 16 == 0;
+}
+
 int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -1227,6 +1244,41 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+
+    if (ggml_metal_wide_copy_on() && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        nb00 == sizeof(float) && nb0 == sizeof(float) && ne00 % 4 == 0 && ne00 >= 1024 &&
+        ggml_metal_aligned16(nb01, nb02, nb03, nb1, nb2, nb3,
+                             ggml_metal_get_buffer_id(op->src[0]).offs, ggml_metal_get_buffer_id(op).offs)) {
+        auto pipe = ggml_metal_library_get_pipeline_get_rows_vec4(lib, GGML_TYPE_F32);
+
+        ggml_metal_kargs_get_rows args = {
+            /*.ne00t =*/ ne00,
+            /*.ne00  =*/ ne00,
+            /*.nb01  =*/ nb01,
+            /*.nb02  =*/ nb02,
+            /*.nb03  =*/ nb03,
+            /*.ne10  =*/ ne10,
+            /*.nb10  =*/ nb10,
+            /*.nb11  =*/ nb11,
+            /*.nb12  =*/ nb12,
+            /*.nb1   =*/ nb1,
+            /*.nb2   =*/ nb2,
+            /*.nb3   =*/ nb3,
+        };
+
+        const int nth = 256;
+        const int nw0 = (ne00/4 + nth*4 - 1)/(nth*4);
+
+        ggml_metal_encoder_set_pipeline(enc, pipe);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, nw0*ne10, ne11, ne12, nth, 1, 1);
+
+        return 1;
+    }
 
     auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
 
@@ -2273,6 +2325,47 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+
+    if (ggml_metal_wide_copy_on() && op->src[0]->type == op->type &&
+        (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+        ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
+        nb00 == ggml_type_size(op->type) && nb0 == ggml_type_size(op->type) && ne00 % 4 == 0 && ne00 >= 1024 &&
+        ggml_metal_aligned16(nb01, nb02, nb03, nb1, nb2, nb3,
+                             ggml_metal_get_buffer_id(op->src[0]).offs, ggml_metal_get_buffer_id(op).offs)) {
+        auto pipe = ggml_metal_library_get_pipeline_cpy_vec4(lib, op->type);
+
+        ggml_metal_kargs_cpy args = {
+            /*.nk0  =*/ ne00,
+            /*.ne00 =*/ ne00,
+            /*.ne01 =*/ ne01,
+            /*.ne02 =*/ ne02,
+            /*.ne03 =*/ ne03,
+            /*.nb00 =*/ nb00,
+            /*.nb01 =*/ nb01,
+            /*.nb02 =*/ nb02,
+            /*.nb03 =*/ nb03,
+            /*.ne0  =*/ ne0,
+            /*.ne1  =*/ ne1,
+            /*.ne2  =*/ ne2,
+            /*.ne3  =*/ ne3,
+            /*.nb0  =*/ nb0,
+            /*.nb1  =*/ nb1,
+            /*.nb2  =*/ nb2,
+            /*.nb3  =*/ nb3,
+        };
+
+        const int nth = 256;
+        const int nw0 = (ne00/4 + nth*4 - 1)/(nth*4);
+
+        ggml_metal_encoder_set_pipeline(enc, pipe);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, nw0, ne01, ne02*ne03, nth, 1, 1);
+
+        return 1;
+    }
 
     auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, op->src[0]->type, op->type);
 

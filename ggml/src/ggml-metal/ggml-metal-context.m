@@ -488,10 +488,11 @@ static long   g_prof_graphs = 0;
 static double g_prof_total  = 0.0;
 
 static int ggml_metal_prof_on(void) {
+    // 1 = a run of unnamed nodes with the next named one · 2 = EVERY node on its own, keyed "OP:name" (no fusion)
     static int on = -1;
     if (on < 0) {
         const char * e = getenv("GGML_METAL_PROF");
-        on = (e && atoi(e) > 0) ? 1 : 0;
+        on = (e && atoi(e) > 0) ? atoi(e) : 0;
     }
     return on;
 }
@@ -569,7 +570,7 @@ static enum ggml_status ggml_metal_graph_compute_prof(ggml_metal_t ctx, struct g
     int s = 0;
     while (s < gf->n_nodes) {
         int e = s;
-        while (e < gf->n_nodes - 1 && !ggml_metal_prof_named(gf->nodes[e])) {
+        while (ggml_metal_prof_on() < 2 && e < gf->n_nodes - 1 && !ggml_metal_prof_named(gf->nodes[e])) {
             e++;
         }
         @autoreleasepool {
@@ -592,7 +593,20 @@ static enum ggml_status ggml_metal_graph_compute_prof(ggml_metal_t ctx, struct g
             }
             const double dt = [cmd_buf GPUEndTime] - [cmd_buf GPUStartTime];
             total += dt;
-            ggml_metal_prof_add(ggml_metal_prof_named(gf->nodes[e]) ? gf->nodes[e]->name : "", dt, e - s + 1);
+            if (ggml_metal_prof_on() >= 3 && g_prof_graphs == 2) {   // level 3: one graph (the third) listed node by node
+                const struct ggml_tensor * n = gf->nodes[e];
+                fprintf(stderr, "NODE %5d %-16s %-28s ne=[%lld,%lld,%lld,%lld] %9.3f MB src0=%-24s %8.1f us\n", e, ggml_op_desc(n),
+                        n->name, (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3],
+                        ggml_nbytes(n)/1e6, n->src[0] ? n->src[0]->name : "-", 1e6*dt);
+            }
+            if (ggml_metal_prof_on() >= 2) {
+                char key[64];
+                const struct ggml_tensor * n = gf->nodes[e];
+                snprintf(key, sizeof(key), "%s:%s", ggml_op_desc(n), ggml_metal_prof_named(n) ? n->name : "-");
+                ggml_metal_prof_add(key, dt, 1);
+            } else {
+                ggml_metal_prof_add(ggml_metal_prof_named(gf->nodes[e]) ? gf->nodes[e]->name : "", dt, e - s + 1);
+            }
         }
         s = e + 1;
     }
