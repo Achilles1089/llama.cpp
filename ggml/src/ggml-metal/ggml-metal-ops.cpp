@@ -356,6 +356,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_qsa_sel_mask(ctx, idx);
             } break;
+        case GGML_OP_QWEN4_HC_DOWN:
+        case GGML_OP_QWEN4_HC_UP_PRE:
+            {
+                n_fuse = ggml_metal_op_qwen4_hc(ctx, idx);
+            } break;
         case GGML_OP_SOFT_MAX:
             {
                 n_fuse = ggml_metal_op_soft_max(ctx, idx);
@@ -1523,6 +1528,84 @@ int ggml_metal_op_qsa_sel_mask(ggml_metal_op_t ctx, int idx) {
     const int n_rows = (int) (mask->ne[1]*mask->ne[2]*mask->ne[3]);
     const int nth = 256;
     ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+// GGML_OP_QWEN4_HC_DOWN / GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04): the hyper-connection mixer in two dispatches
+// (was ~9: rms_norm·gamma, the down|inject matmul, scale, silu, the up matmul, the gated mean, sigmoid, scale).
+// Tokens go in groups of NT (1/2/4/8) held in registers, so the weights are read once per group.
+static int ggml_metal_qwen4_hc_nt(int64_t T) {
+    return T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+}
+
+int ggml_metal_op_qwen4_hc(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * s0 = op->src[0];
+    const ggml_tensor * s1 = op->src[1];
+    const ggml_tensor * w  = op->src[2];
+
+    const int nsg = 4;
+
+    if (op->op == GGML_OP_QWEN4_HC_DOWN) {
+        const int64_t T  = s0->ne[2];
+        const int     nt = ggml_metal_qwen4_hc_nt(T);
+
+        auto pipeline = ggml_metal_library_get_pipeline_qwen4_hc(ctx->lib, op, nt);
+
+        ggml_metal_kargs_qwen4_hc_down args = {
+            /*.n_embd =*/ (int32_t) s0->ne[0],
+            /*.n_lo   =*/ ggml_get_op_params_i32(op, 0),
+            /*.n_rows =*/ (int32_t) w->ne[1],
+            /*.T      =*/ (int32_t) T,
+            /*.eps    =*/ ggml_get_op_params_f32(op, 1),
+            /*.scale  =*/ ggml_get_op_params_f32(op, 2),
+            /*.nb_x1  =*/ s0->nb[1],
+            /*.nb_x2  =*/ s0->nb[2],
+            /*.nb_g1  =*/ s1->nb[1],
+            /*.nb_w1  =*/ w->nb[1],
+            /*.nb_d1  =*/ op->nb[1],
+        };
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(s0), 1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(s1), 2);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 4);
+
+        // v2: one threadgroup per weight row, one simdgroup per stream (hc = 4); the streams' sums meet in threadgroup memory
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(4*nt*sizeof(float), 16), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) w->ne[1], (int) ((T + nt - 1)/nt), 1, 32*4, 1, 1);
+    } else {
+        const int64_t T  = op->ne[1];
+        const int     nt = ggml_metal_qwen4_hc_nt(T);
+        const int     no = nt <= 2 ? 4 : nt == 4 ? 2 : 1;   // outputs per simdgroup: the kernel's NO for this NT
+
+        auto pipeline = ggml_metal_library_get_pipeline_qwen4_hc(ctx->lib, op, nt);
+
+        ggml_metal_kargs_qwen4_hc_up_pre args = {
+            /*.n_embd =*/ (int32_t) op->ne[0],
+            /*.n_lo   =*/ (int32_t) s1->ne[0],
+            /*.T      =*/ (int32_t) T,
+            /*.scale  =*/ ggml_get_op_params_f32(op, 1),
+            /*.nb_xn1 =*/ s0->nb[1],
+            /*.nb_lo1 =*/ s1->nb[1],
+            /*.nb_w1  =*/ w->nb[1],
+            /*.nb_d1  =*/ op->nb[1],
+        };
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(s0), 1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(s1), 2);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 4);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((op->ne[0] + nsg*no - 1)/(nsg*no)), (int) ((T + nt - 1)/nt), 1, 32*nsg, 1, 1);
+    }
 
     return 1;
 }

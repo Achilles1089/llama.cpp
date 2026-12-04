@@ -1096,6 +1096,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "QSA_SEL_MASK",
+    "QWEN4_HC_DOWN",
+    "QWEN4_HC_UP_PRE",
 
     "UNARY",
 
@@ -1113,7 +1115,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1212,6 +1214,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "qsa_sel_mask(kq_mask, score, top_k, pool_idxs, tail_idxs)",
+    "qwen4_hc_down(x, w_norm, w)",
+    "qwen4_hc_up_pre(xn, lo, w_up)",
 
     "unary(x)",
 
@@ -1229,7 +1233,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6582,6 +6586,69 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
         struct ggml_tensor  * gate,
         float                 scale) {
     return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
+}
+
+// ggml_qwen4_hc_down
+
+struct ggml_tensor * ggml_qwen4_hc_down(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w_norm,
+        struct ggml_tensor  * w,
+        int                   n_lo,
+        float                 eps,
+        float                 scale) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w_norm->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32);
+    const int64_t n_embd = x->ne[0], hc = x->ne[1], T = x->ne[2];
+    GGML_ASSERT(x->ne[3] == 1 && x->nb[0] == sizeof(float));
+    GGML_ASSERT(w_norm->ne[0] == n_embd && w_norm->ne[1] == hc && ggml_is_contiguous(w_norm));
+    GGML_ASSERT(w->ne[0] == hc*n_embd && w->ne[1] == n_lo + hc && w->nb[0] == ggml_type_size(w->type));
+    GGML_ASSERT(hc <= 8);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd + n_lo + hc, T);
+
+    int32_t params[3] = { n_lo, 0, 0 };
+    memcpy(&params[1], &eps,   sizeof(float));
+    memcpy(&params[2], &scale, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_QWEN4_HC_DOWN;
+    result->src[0] = x;
+    result->src[1] = w_norm;
+    result->src[2] = w;
+
+    return result;
+}
+
+// ggml_qwen4_hc_up_pre
+
+struct ggml_tensor * ggml_qwen4_hc_up_pre(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * xn,
+        struct ggml_tensor  * lo,
+        struct ggml_tensor  * w_up,
+        int                   hc,
+        float                 scale) {
+    GGML_ASSERT(xn->type == GGML_TYPE_F32 && lo->type == GGML_TYPE_F32);
+    GGML_ASSERT(w_up->type == GGML_TYPE_BF16 || w_up->type == GGML_TYPE_F16 || w_up->type == GGML_TYPE_F32);
+    const int64_t hc_dim = xn->ne[0], T = xn->ne[1], n_lo = lo->ne[0];
+    GGML_ASSERT(hc > 0 && hc <= 8 && hc_dim % hc == 0 && lo->ne[1] == T);
+    GGML_ASSERT(xn->nb[0] == sizeof(float) && lo->nb[0] == sizeof(float));
+    GGML_ASSERT(w_up->ne[0] == n_lo && w_up->ne[1] == hc_dim && w_up->nb[0] == ggml_type_size(w_up->type));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc_dim/hc, T);
+
+    int32_t params[2] = { hc, 0 };
+    memcpy(&params[1], &scale, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_QWEN4_HC_UP_PRE;
+    result->src[0] = xn;
+    result->src[1] = lo;
+    result->src[2] = w_up;
+
+    return result;
 }
 
 // ggml_qsa_sel_mask

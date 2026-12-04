@@ -1357,6 +1357,31 @@ typedef struct {   // GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04)
     uint64_t nb_d1, nb_d2, nb_d3;
 } ggml_metal_kargs_qsa_sel_mask;
 
+typedef struct {   // GGML_OP_QWEN4_HC_DOWN (Forge, 2026-12-04)
+    int32_t  n_embd;
+    int32_t  n_lo;
+    int32_t  n_rows;
+    int32_t  T;
+    float    eps;
+    float    scale;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_g1;
+    uint64_t nb_w1;
+    uint64_t nb_d1;
+} ggml_metal_kargs_qwen4_hc_down;
+
+typedef struct {   // GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04)
+    int32_t  n_embd;
+    int32_t  n_lo;
+    int32_t  T;
+    float    scale;
+    uint64_t nb_xn1;
+    uint64_t nb_lo1;
+    uint64_t nb_w1;
+    uint64_t nb_d1;
+} ggml_metal_kargs_qwen4_hc_up_pre;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne01;

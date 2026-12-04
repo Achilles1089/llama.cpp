@@ -586,6 +586,8 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_QSA_SEL_MASK,
+        GGML_OP_QWEN4_HC_DOWN,
+        GGML_OP_QWEN4_HC_UP_PRE,
 
         GGML_OP_UNARY,
 
@@ -2738,6 +2740,29 @@ extern "C" {
             struct ggml_tensor  * top_k,
             struct ggml_tensor  * pool_idxs,
             struct ggml_tensor  * tail_idxs);
+
+    // THE QWEN4 HYPER-CONNECTION MIXER in two ops (Forge, 2026-12-04, the kernel campaign; was ~6 kernels a mix + 2 a combine)
+    //   ggml_qwen4_hc_down:   x [n_embd, hc, T] F32 · w_norm [n_embd, hc] F32 · w [hc*n_embd, n_lo + hc] (BF16/F16/F32)
+    //     → [hc*n_embd + n_lo + hc, T] F32 = xn | silu(scale*W[0:n_lo]·xn) | 2*sigmoid(scale*W[n_lo:]·xn)
+    //     xn = the grouped RMS norm of each stream (eps) times w_norm — what build_hc_mix's rms_norm·mul makes
+    GGML_API struct ggml_tensor * ggml_qwen4_hc_down(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w_norm,
+            struct ggml_tensor  * w,
+            int                   n_lo,
+            float                 eps,
+            float                 scale);
+
+    //   ggml_qwen4_hc_up_pre: xn [hc*n_embd, T] · lo [n_lo, T] (views of hc_down's rows) · w_up [n_lo, hc*n_embd]
+    //     → [n_embd, T] F32: scale * sum_c sigmoid(W_up[c*n_embd + i]·lo) * xn[c*n_embd + i]
+    GGML_API struct ggml_tensor * ggml_qwen4_hc_up_pre(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * xn,
+            struct ggml_tensor  * lo,
+            struct ggml_tensor  * w_up,
+            int                   hc,
+            float                 scale);
 
     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
             struct ggml_context * ctx,

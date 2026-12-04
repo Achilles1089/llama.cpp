@@ -11647,6 +11647,92 @@ void ggml_compute_forward_dsv4_hc_post(
 
 // ggml_compute_forward_qsa_sel_mask (Forge, 2026-12-04) — the reference the Metal kernel is checked against
 
+// THE QWEN4 HYPER-CONNECTION MIXER (Forge, 2026-12-04): the reference both Metal kernels are tested against
+static void qwen4_hc_row_to_f32(const ggml_tensor * w, int64_t r, float * out) {
+    const char * row = (const char *) w->data + r*w->nb[1];
+    if (w->type == GGML_TYPE_F32) {
+        memcpy(out, row, w->ne[0]*sizeof(float));
+    } else {
+        ggml_get_type_traits(w->type)->to_float(row, out, w->ne[0]);
+    }
+}
+
+void ggml_compute_forward_qwen4_hc_down(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x  = dst->src[0];
+    const ggml_tensor * wn = dst->src[1];
+    const ggml_tensor * w  = dst->src[2];
+
+    const int32_t n_lo  = ggml_get_op_params_i32(dst, 0);
+    const float   eps   = ggml_get_op_params_f32(dst, 1);
+    const float   scale = ggml_get_op_params_f32(dst, 2);
+
+    const int64_t n_embd = x->ne[0], hc = x->ne[1], T = x->ne[2];
+    const int64_t K = hc*n_embd, n_rows = n_lo + hc;
+
+    std::vector<float> xn(K), wrow(K);
+
+    for (int64_t t = params->ith; t < T; t += params->nth) {
+        for (int64_t c = 0; c < hc; ++c) {
+            const float * xs = (const float *) ((const char *) x->data + c*x->nb[1] + t*x->nb[2]);
+            const float * g  = (const float *) ((const char *) wn->data + c*wn->nb[1]);
+            double ss = 0.0;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                ss += (double) xs[i]*xs[i];
+            }
+            const float inv = 1.0f/sqrtf((float) (ss/n_embd) + eps);
+            for (int64_t i = 0; i < n_embd; ++i) {
+                xn[c*n_embd + i] = xs[i]*inv*g[i];
+            }
+        }
+        float * d = (float *) ((char *) dst->data + t*dst->nb[1]);
+        memcpy(d, xn.data(), K*sizeof(float));
+        for (int64_t r = 0; r < n_rows; ++r) {
+            qwen4_hc_row_to_f32(w, r, wrow.data());
+            float acc = 0.0f;
+            for (int64_t j = 0; j < K; ++j) {
+                acc += wrow[j]*xn[j];
+            }
+            const float v = acc*scale;
+            d[K + r] = r < n_lo ? v/(1.0f + expf(-v)) : 2.0f/(1.0f + expf(-v));
+        }
+    }
+}
+
+void ggml_compute_forward_qwen4_hc_up_pre(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * xn = dst->src[0];
+    const ggml_tensor * lo = dst->src[1];
+    const ggml_tensor * w  = dst->src[2];
+
+    const int32_t hc    = ggml_get_op_params_i32(dst, 0);
+    const float   scale = ggml_get_op_params_f32(dst, 1);
+
+    const int64_t n_embd = dst->ne[0], T = dst->ne[1], n_lo = lo->ne[0];
+
+    std::vector<float> wrow(n_lo);
+
+    for (int64_t t = params->ith; t < T; t += params->nth) {
+        const float * xs = (const float *) ((const char *) xn->data + t*xn->nb[1]);
+        const float * ls = (const float *) ((const char *) lo->data + t*lo->nb[1]);
+        float * d = (float *) ((char *) dst->data + t*dst->nb[1]);
+        for (int64_t i = 0; i < n_embd; ++i) {
+            float acc = 0.0f;
+            for (int64_t c = 0; c < hc; ++c) {
+                qwen4_hc_row_to_f32(w, c*n_embd + i, wrow.data());
+                float g = 0.0f;
+                for (int64_t k = 0; k < n_lo; ++k) {
+                    g += wrow[k]*ls[k];
+                }
+                acc += xs[c*n_embd + i]/(1.0f + expf(-g));
+            }
+            d[i] = acc*scale;
+        }
+    }
+}
+
 void ggml_compute_forward_qsa_sel_mask(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

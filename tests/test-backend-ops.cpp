@@ -4520,6 +4520,81 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 
 
 // GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04): the QSA selection mask in one op
+// GGML_OP_QWEN4_HC_DOWN + GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04, the Qwen4 kernel campaign): the hyper-connection
+// mixer. fused = the two ops; !fused = the chain build_hc_mix builds without them, so perf mode times one against the
+// other. The output is the mixed stream next to the activated inject weights.
+struct test_qwen4_hc_mix : public test_case {
+    const ggml_type wtype;
+    const int64_t n_embd;
+    const int64_t hc;
+    const int64_t n_lo;
+    const int64_t T;
+    const bool    fused;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return fused ? "QWEN4_HC_MIX" : "QWEN4_HC_MIX_UNFUSED";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(wtype, n_embd, hc, n_lo, T, fused);
+    }
+
+    test_qwen4_hc_mix(ggml_type wtype = GGML_TYPE_BF16, int64_t n_embd = 256, int64_t hc = 4, int64_t n_lo = 128,
+                      int64_t T = 1, bool fused = true)
+        : wtype(wtype), n_embd(n_embd), hc(hc), n_lo(n_lo), T(T), fused(fused) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, T);
+        ggml_set_name(x, "x");
+        ggml_tensor * gn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(gn, "w_norm");
+        ggml_tensor * wd = ggml_new_tensor_2d(ctx, wtype, hc*n_embd, n_lo + hc);
+        ggml_set_name(wd, "w_down_inject");
+        ggml_tensor * wu = ggml_new_tensor_2d(ctx, wtype, n_lo, hc*n_embd);
+        ggml_set_name(wu, "w_up");
+
+        const float eps   = 1e-6f;
+        const float scale = 1.0f/(float) hc;
+
+        ggml_tensor * mixed = nullptr;
+        ggml_tensor * inj   = nullptr;
+        if (fused) {
+            ggml_tensor * d = ggml_qwen4_hc_down(ctx, x, gn, wd, (int) n_lo, eps, scale);
+            ggml_set_name(d, "hc_down");
+            ggml_tensor * xn = ggml_view_2d(ctx, d, hc*n_embd, T, d->nb[1], 0);
+            ggml_tensor * lo = ggml_view_2d(ctx, d, n_lo, T, d->nb[1], ggml_row_size(d->type, hc*n_embd));
+            inj   = ggml_view_2d(ctx, d, hc, T, d->nb[1], ggml_row_size(d->type, hc*n_embd + n_lo));
+            mixed = ggml_qwen4_hc_up_pre(ctx, xn, lo, wu, (int) hc, scale);
+        } else {
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), gn);
+            xn = ggml_reshape_2d(ctx, xn, hc*n_embd, T);
+            ggml_tensor * li = ggml_scale(ctx, ggml_mul_mat(ctx, wd, xn), scale);
+            ggml_tensor * lo = ggml_silu(ctx, ggml_view_2d(ctx, li, n_lo, T, li->nb[1], 0));
+            inj = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_view_2d(ctx, li, hc, T, li->nb[1], ggml_row_size(li->type, n_lo))), 2.0f);
+            ggml_tensor * gate = ggml_mul_mat(ctx, wu, lo);
+            mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, T), ggml_reshape_3d(ctx, gate, n_embd, hc, T), scale);
+        }
+        ggml_set_name(mixed, "mixed");
+        ggml_tensor * out = ggml_concat(ctx, mixed, ggml_cont(ctx, inj), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "w_norm") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else if (name == "w_down_inject" || name == "w_up") {
+                init_tensor_uniform(t, -0.05f, 0.05f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_qsa_sel_mask : public test_case {
     const ggml_type type;
     const int64_t n_kv;
@@ -9852,6 +9927,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
+    // the Qwen4 hyper-connection mixer: small shapes, every token group (13 = a full NT 8 group and a 5-token tail), the
+    // real swarm shapes (2048 x 4 streams, low rank 256) at one agent and sixteen, and f16 weights
+    for (int64_t T : {1, 2, 3, 8, 13}) {
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_BF16, 256, 4, 128, T, true));
+    }
+    for (int64_t T : {1, 16}) {
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_BF16, 2048, 4, 256, T, true));
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_BF16, 2048, 4, 256, T, false));
+    }
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_F16, 512, 4, 256, 5, true));
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 1024, 4, 64, 3, 1));
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F32, 1024, 4, 64, 3, 1));
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 33000, 4, 512, 3, 1));
@@ -12211,6 +12296,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t ns : {1, 16}) {
         test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {524288, ns, 1, 1}));
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 524288, (int) ns + 1, (int) ns));
+    }
+    // QWEN4_SWARM: the hyper-connection mixer (two per layer), fused against the chain it replaces, at 1..16 tokens
+    for (int64_t T : {1, 2, 4, 8, 16}) {
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_BF16, 2048, 4, 256, T, true));
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_BF16, 2048, 4, 256, T, false));
     }
     for (int64_t n : {1, 16}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));

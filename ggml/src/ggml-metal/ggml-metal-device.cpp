@@ -548,6 +548,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_sel_mask(ggm
     return res;
 }
 
+// GGML_OP_QWEN4_HC_DOWN / GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04): one kernel per weight type and token group NT
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4_hc(ggml_metal_library_t lib, const ggml_tensor * op, int nt) {
+    GGML_ASSERT(op->op == GGML_OP_QWEN4_HC_DOWN || op->op == GGML_OP_QWEN4_HC_UP_PRE);
+    char name[256];
+    snprintf(name, 256, "kernel_qwen4_hc_%s_%s_nt%d", op->op == GGML_OP_QWEN4_HC_DOWN ? "down" : "up_pre",
+            ggml_type_name(op->src[2]->type), nt);
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_metal_library_t lib, const ggml_tensor * op) {
     char name[256];
     const char * base = nullptr;

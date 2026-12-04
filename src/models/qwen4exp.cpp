@@ -327,6 +327,22 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     return std::make_unique<graph>(*this, params);
 }
 
+// QWEN4_HC_FUSED=0 turns the fused hyper-connection mixer off; QWEN4_HC_FUSED_MAX (default 1) is the largest batch it
+// takes (read once per process, like the other campaign switches). hcbench on the M1 Max (80 modules, 676 MB of BF16
+// weights streaming, µs per module, warm): T=1 unfused 75 → fused 64; T=2 68 vs 77; T=4 69 vs 128; T=16 105 vs 350 —
+// the unfused matmuls take extra tokens almost free, the fused kernels re-read x per token, so one token only.
+static int64_t qwen4_hc_fused_max() {
+    static const int64_t v = [] {
+        const char * e = getenv("QWEN4_HC_FUSED");
+        if (e && atoi(e) == 0) {
+            return (int64_t) 0;
+        }
+        const char * m = getenv("QWEN4_HC_FUSED_MAX");
+        return m ? (int64_t) atoll(m) : (int64_t) 1;
+    }();
+    return v;
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
@@ -344,6 +360,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
+    // QWEN4_HC_FUSED (Forge, 2026-12-04, the kernel campaign): the whole mixer in two ops — hc_down (the grouped norm,
+    // the down|inject matmul, silu, 2·sigmoid) and hc_up_pre (the up matmul and the gated mean), where the chain below
+    // takes ~9. The inject weights come out pre-activated, so build_hc_combine skips its sigmoid and ×2. Single-token
+    // steps only by default (QWEN4_HC_FUSED_MAX, see qwen4_hc_fused_max): one agent decoding. QWEN4_HC_FUSED=0 = the
+    // chain everywhere.
+    hc_inject_act = false;
+    if (inject && w_down_inject && il >= 0 && nt <= qwen4_hc_fused_max() && (!loras || loras->empty())) {
+        const int64_t n_lo = w_down_inject->ne[1] - hc;
+        const bool shapes_ok = hc == 4 && n_embd % 128 == 0 && (n_lo == 128 || n_lo == 256) &&
+                w_up->ne[0] == n_lo && w_up->ne[1] == hc_dim && w_down_inject->type == w_up->type &&
+                (w_up->type == GGML_TYPE_BF16 || w_up->type == GGML_TYPE_F16) && ggml_is_contiguous(x);
+        if (shapes_ok) {
+            ggml_tensor * d = ggml_qwen4_hc_down(ctx0, x, w_norm, w_down_inject, (int) n_lo, hparams.f_norm_rms_eps, 1.0f / (float) hc);
+            cb(d, "hc_down", il);
+            ggml_tensor * xn  = ggml_view_2d(ctx0, d, hc_dim, nt, d->nb[1], 0);
+            ggml_tensor * lo  = ggml_view_2d(ctx0, d, n_lo,   nt, d->nb[1], ggml_row_size(d->type, hc_dim));
+            ggml_tensor * inj = ggml_view_2d(ctx0, d, hc,     nt, d->nb[1], ggml_row_size(d->type, hc_dim + n_lo));
+            ggml_tensor * mixed = ggml_qwen4_hc_up_pre(ctx0, xn, lo, w_up, (int) hc, 1.0f / (float) hc);
+            cb(mixed, "hc_mixed", il);
+            cb(inj, "hc_inject", il);
+            *inject = inj;   // 2·sigmoid(·/hc) already applied
+            hc_inject_act = true;
+            return mixed;
+        }
+    }
+
     ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
@@ -408,8 +450,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t nt = residual->ne[2];
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);   // build_hc_mix scaled it by 1/hc
-    w = ggml_scale(ctx0, w, 2.0f);
+    // (the fused mixer hands them over already activated: hc_inject_act)
+    ggml_tensor * w = inject;
+    if (!hc_inject_act) {
+        w = ggml_sigmoid(ctx0, inject);   // build_hc_mix scaled it by 1/hc
+        w = ggml_scale(ctx0, w, 2.0f);
+    }
 
     ggml_tensor * cur = nullptr;
     if (cparams.fused_dsv4_hc_post && il >= 0) {
@@ -417,6 +463,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
     } else {
+        if (!ggml_is_contiguous(w)) {
+            w = ggml_cont(ctx0, w);   // the fused mixer's inject is a strided view of its output
+        }
         w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
 
         ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);

@@ -829,3 +829,187 @@ typedef decltype(kernel_qsa_sel_mask<float>) kernel_qsa_sel_mask_t;
 
 template [[host_name("kernel_qsa_sel_mask_f32")]] kernel kernel_qsa_sel_mask_t kernel_qsa_sel_mask<float>;
 template [[host_name("kernel_qsa_sel_mask_f16")]] kernel kernel_qsa_sel_mask_t kernel_qsa_sel_mask<half>;
+
+// the mixer's weight loads: half4 converts natively; bf16 rides as ushort4 and widens by a shift (bf16 is the top half of
+// an f32) — the M1 has no native bfloat, and Metal's bfloat4 conversion cost hc_up_pre 40% of its time
+static inline float4 qwen4_hc_w4(half4 v)   { return float4(v); }
+static inline float4 qwen4_hc_w4(ushort4 v) { return as_type<float4>(uint4(v) << 16); }
+
+// GGML_OP_QWEN4_HC_DOWN (Forge, 2026-12-04, the Qwen4 kernel campaign): the hyper-connection mixer's front half in one
+// dispatch — grouped RMSNorm × gamma, the [down | inject] matmul, × scale (1/hc), silu on the n_lo low-rank rows and
+// 2·sigmoid on the inject rows (build_hc_combine's scatter weights, pre-activated). v2: one threadgroup per weight row,
+// one simdgroup per stream (4× the simdgroups of v1, which read the weights at ~40% of bandwidth). Each simdgroup sweeps
+// its stream of x for the NT tokens: the dot with W·gamma and Σx² ride the same pass, so the norm needs no prologue; it
+// writes its stream's slice of xn, and simdgroup 0 adds the streams and applies the activation.
+template<typename W4, short NT, short HC>
+kernel void kernel_qwen4_hc_down(
+        constant ggml_metal_kargs_qwen4_hc_down & args,
+        device const char * x,
+        device const char * g,
+        device const char * w,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int r  = tgpig.x;
+    const int c  = sgitg;
+    const int t0 = tgpig.y*NT;
+    const int nt = min((int) NT, args.T - t0);
+    const int n4 = args.n_embd/4;
+
+    device const W4     * ws = (device const W4 *) (w + (uint64_t) r*args.nb_w1) + c*n4;
+    device const float4 * gs = (device const float4 *) (g + c*args.nb_g1);
+    device const char   * xs = x + c*args.nb_x1 + (uint64_t) t0*args.nb_x2;
+
+    float pc[NT];
+    float ss[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        pc[t] = 0.0f;
+        ss[t] = 0.0f;
+    }
+
+#pragma unroll(4)
+    for (int i4 = tiisg; i4 < n4; i4 += 32) {
+        const float4 wg = qwen4_hc_w4(ws[i4])*gs[i4];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            if (t < nt) {
+                const float4 xv = ((device const float4 *) (xs + t*args.nb_x2))[i4];
+                pc[t] += dot(wg, xv);
+                ss[t] += dot(xv, xv);
+            }
+        }
+    }
+
+    float inv[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        inv[t] = 1.0f/sqrt(simd_sum(ss[t])/args.n_embd + args.eps);
+        const float s = simd_sum(pc[t])*inv[t];
+        if (tiisg == 0) {
+            shmem[c*NT + t] = s;
+        }
+    }
+
+    // this stream's slice of xn: 32 elements per row, stepping over every row's threadgroup
+    for (int i = r*32 + tiisg; i < args.n_embd; i += args.n_rows*32) {
+        const float gv = ((device const float *) (g + c*args.nb_g1))[i];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            if (t < nt) {
+                const float xv = ((device const float *) (xs + t*args.nb_x2))[i];
+                ((device float *) (dst + (uint64_t) (t0 + t)*args.nb_d1))[c*args.n_embd + i] = xv*inv[t]*gv;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0 && tiisg < nt) {
+        float s = 0.0f;
+        FOR_UNROLL (short cc = 0; cc < HC; ++cc) {
+            s += shmem[cc*NT + tiisg];
+        }
+        const float v = s*args.scale;
+        ((device float *) (dst + (uint64_t) (t0 + tiisg)*args.nb_d1))[HC*args.n_embd + r] =
+            r < args.n_lo ? v/(1.0f + exp(-v)) : 2.0f/(1.0f + exp(-v));
+    }
+}
+
+typedef decltype(kernel_qwen4_hc_down<half4, 1, 4>) kernel_qwen4_hc_down_t;
+
+template [[host_name("kernel_qwen4_hc_down_f16_nt1")]] kernel kernel_qwen4_hc_down_t kernel_qwen4_hc_down<half4, 1, 4>;
+template [[host_name("kernel_qwen4_hc_down_f16_nt2")]] kernel kernel_qwen4_hc_down_t kernel_qwen4_hc_down<half4, 2, 4>;
+template [[host_name("kernel_qwen4_hc_down_f16_nt4")]] kernel kernel_qwen4_hc_down_t kernel_qwen4_hc_down<half4, 4, 4>;
+template [[host_name("kernel_qwen4_hc_down_f16_nt8")]] kernel kernel_qwen4_hc_down_t kernel_qwen4_hc_down<half4, 8, 4>;
+template [[host_name("kernel_qwen4_hc_down_bf16_nt1")]] kernel kernel_qwen4_hc_down_t kernel_qwen4_hc_down<ushort4, 1, 4>;
+template [[host_name("kernel_qwen4_hc_down_bf16_nt2")]] kernel kernel_qwen4_hc_down_t kernel_qwen4_hc_down<ushort4, 2, 4>;
+template [[host_name("kernel_qwen4_hc_down_bf16_nt4")]] kernel kernel_qwen4_hc_down_t kernel_qwen4_hc_down<ushort4, 4, 4>;
+template [[host_name("kernel_qwen4_hc_down_bf16_nt8")]] kernel kernel_qwen4_hc_down_t kernel_qwen4_hc_down<ushort4, 8, 4>;
+
+// GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04): the mixer's back half in one dispatch — gate = W_up·lo, then
+// mixed = scale·Σ_c sigmoid(gate_c)·xn_c (dsv4_hc_pre_gated's mean). One simdgroup per NO outputs; each lane keeps its
+// float4 slices of lo for the NT tokens in registers. v2: every row's partial dot is taken first (the loads stay free to
+// pipeline), the simd_sums after. n_lo is 128 or 256 (one or two float4 per lane).
+template<typename W4, short NT, short HC, short NO>
+kernel void kernel_qwen4_hc_up_pre(
+        constant ggml_metal_kargs_qwen4_hc_up_pre & args,
+        device const char * xn,
+        device const char * lo,
+        device const char * w,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort   nsg[[simdgroups_per_threadgroup]]) {
+    const int i0 = (tgpig.x*nsg + sgitg)*NO;
+    if (i0 >= args.n_embd) {
+        return;
+    }
+    const int  t0  = tgpig.y*NT;
+    const int  nt  = min((int) NT, args.T - t0);
+    const bool two = args.n_lo > 128;
+
+    float4 lr0[NT];
+    float4 lr1[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        lr0[t] = float4(0.0f);
+        lr1[t] = float4(0.0f);
+        if (t < nt) {
+            device const float4 * ls = (device const float4 *) (lo + (uint64_t) (t0 + t)*args.nb_lo1);
+            lr0[t] = ls[tiisg];
+            if (two) {
+                lr1[t] = ls[tiisg + 32];
+            }
+        }
+    }
+
+    float part[NO][HC][NT];
+    FOR_UNROLL (short o = 0; o < NO; ++o) {
+        const int i = min(i0 + o, args.n_embd - 1);   // a tail output repeats the last row and is never written
+        FOR_UNROLL (short c = 0; c < HC; ++c) {
+            device const W4 * wr = (device const W4 *) (w + (uint64_t) (c*args.n_embd + i)*args.nb_w1);
+            const float4 w0 = qwen4_hc_w4(wr[tiisg]);
+            float4 w1 = float4(0.0f);
+            if (two) {
+                w1 = qwen4_hc_w4(wr[tiisg + 32]);
+            }
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                part[o][c][t] = dot(w0, lr0[t]) + dot(w1, lr1[t]);
+            }
+        }
+    }
+
+    FOR_UNROLL (short o = 0; o < NO; ++o) {
+        const int i = i0 + o;
+        float mix[NT];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            mix[t] = 0.0f;
+        }
+        FOR_UNROLL (short c = 0; c < HC; ++c) {
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                const float gte = simd_sum(part[o][c][t]);
+                if (t < nt && i < args.n_embd) {
+                    const float xv = *((device const float *) (xn + (uint64_t) (t0 + t)*args.nb_xn1) + c*args.n_embd + i);
+                    mix[t] += xv/(1.0f + exp(-gte));
+                }
+            }
+        }
+        if (tiisg == 0 && i < args.n_embd) {
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                if (t < nt) {
+                    *((device float *) (dst + (uint64_t) (t0 + t)*args.nb_d1) + i) = mix[t]*args.scale;
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_qwen4_hc_up_pre<half4, 1, 4, 4>) kernel_qwen4_hc_up_pre_t;
+
+template [[host_name("kernel_qwen4_hc_up_pre_f16_nt1")]] kernel kernel_qwen4_hc_up_pre_t kernel_qwen4_hc_up_pre<half4, 1, 4, 4>;
+template [[host_name("kernel_qwen4_hc_up_pre_f16_nt2")]] kernel kernel_qwen4_hc_up_pre_t kernel_qwen4_hc_up_pre<half4, 2, 4, 4>;
+template [[host_name("kernel_qwen4_hc_up_pre_f16_nt4")]] kernel kernel_qwen4_hc_up_pre_t kernel_qwen4_hc_up_pre<half4, 4, 4, 2>;
+template [[host_name("kernel_qwen4_hc_up_pre_f16_nt8")]] kernel kernel_qwen4_hc_up_pre_t kernel_qwen4_hc_up_pre<half4, 8, 4, 1>;
+template [[host_name("kernel_qwen4_hc_up_pre_bf16_nt1")]] kernel kernel_qwen4_hc_up_pre_t kernel_qwen4_hc_up_pre<ushort4, 1, 4, 4>;
+template [[host_name("kernel_qwen4_hc_up_pre_bf16_nt2")]] kernel kernel_qwen4_hc_up_pre_t kernel_qwen4_hc_up_pre<ushort4, 2, 4, 4>;
+template [[host_name("kernel_qwen4_hc_up_pre_bf16_nt4")]] kernel kernel_qwen4_hc_up_pre_t kernel_qwen4_hc_up_pre<ushort4, 4, 4, 2>;
+template [[host_name("kernel_qwen4_hc_up_pre_bf16_nt8")]] kernel kernel_qwen4_hc_up_pre_t kernel_qwen4_hc_up_pre<ushort4, 8, 4, 1>;
