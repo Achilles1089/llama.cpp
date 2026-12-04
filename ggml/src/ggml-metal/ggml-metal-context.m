@@ -192,7 +192,11 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     }
 }
 
+static void ggml_metal_prof_dump(void);   // GGML_METAL_PROF — defined beside the graph compute below
+
 void ggml_metal_free(ggml_metal_t ctx) {
+    ggml_metal_prof_dump();
+
     GGML_LOG_INFO("%s: deallocating\n", __func__);
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
@@ -471,10 +475,132 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// ── GGML_METAL_PROF=1 (Forge, 2026-12-04, the Qwen4 kernel campaign): GPU time per graph-node NAME ─────────────────
+// Every run of unnamed nodes is encoded together with the next NAMED node (llama's cb() name, "name-il") into a
+// command buffer of its own, committed and waited; its GPU time (GPUEndTime - GPUStartTime) adds up under the base
+// name. Fusion and concurrency stay on INSIDE a run, never across runs. One command buffer per run inflates every row
+// and removes overlap between runs: read the rows as SHARES of the profiled total, held against an unprofiled run.
+// The table goes to stderr when the context is freed. Off (the default) = the normal path, byte for byte.
+#define GGML_METAL_PROF_MAX 1024
+static struct { char name[64]; double t; long runs; long nodes; } g_prof[GGML_METAL_PROF_MAX];
+static int    g_prof_n      = 0;
+static long   g_prof_graphs = 0;
+static double g_prof_total  = 0.0;
+
+static int ggml_metal_prof_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char * e = getenv("GGML_METAL_PROF");
+        on = (e && atoi(e) > 0) ? 1 : 0;
+    }
+    return on;
+}
+
+static bool ggml_metal_prof_named(const struct ggml_tensor * t) {
+    return t->name[0] != '\0' && strstr(t->name, " (") == NULL;
+}
+
+static void ggml_metal_prof_add(const char * name, double t, int nodes) {
+    char base[64];
+    snprintf(base, sizeof(base), "%s", (name && name[0]) ? name : "(tail)");
+    char * dash = strrchr(base, '-');
+    if (dash && dash[1] >= '0' && dash[1] <= '9') {
+        *dash = '\0';
+    }
+    for (int i = 0; i < g_prof_n; ++i) {
+        if (strcmp(g_prof[i].name, base) == 0) {
+            g_prof[i].t += t; g_prof[i].runs++; g_prof[i].nodes += nodes;
+            return;
+        }
+    }
+    if (g_prof_n < GGML_METAL_PROF_MAX) {
+        snprintf(g_prof[g_prof_n].name, sizeof(g_prof[g_prof_n].name), "%s", base);
+        g_prof[g_prof_n].t = t; g_prof[g_prof_n].runs = 1; g_prof[g_prof_n].nodes = nodes;
+        g_prof_n++;
+    }
+}
+
+static void ggml_metal_prof_dump(void) {
+    if (!ggml_metal_prof_on() || g_prof_graphs == 0) {
+        return;
+    }
+    for (int i = 0; i < g_prof_n; ++i) {            // largest first
+        for (int j = i + 1; j < g_prof_n; ++j) {
+            if (g_prof[j].t > g_prof[i].t) {
+                __typeof__(g_prof[0]) tmp = g_prof[i]; g_prof[i] = g_prof[j]; g_prof[j] = tmp;
+            }
+        }
+    }
+    const double G = (double) g_prof_graphs;
+    fprintf(stderr, "GGML_METAL_PROF: %ld graphs · profiled GPU %.3f ms/graph · %d names\n", g_prof_graphs, 1e3*g_prof_total/G, g_prof_n);
+    for (int i = 0; i < g_prof_n; ++i) {
+        fprintf(stderr, "PROF %-34s %9.4f ms/graph %6.2f%%  runs %7.2f/graph  nodes %8.2f/graph\n", g_prof[i].name,
+                1e3*g_prof[i].t/G, 100.0*g_prof[i].t/(g_prof_total > 0 ? g_prof_total : 1), g_prof[i].runs/G, g_prof[i].nodes/G);
+    }
+    g_prof_n = 0; g_prof_graphs = 0; g_prof_total = 0.0;
+}
+
+static bool ggml_metal_prof_decode(const struct ggml_cgraph * gf) {
+    // a ONE-token graph: llama's input embedding ("inp_embd") has ne[1] == n_tokens; no such node → profile it
+    for (int i = 0; i < gf->n_nodes && i < 256; ++i) {
+        if (strcmp(gf->nodes[i]->name, "inp_embd") == 0) {
+            return gf->nodes[i]->ne[1] == 1;
+        }
+    }
+    return true;
+}
+
+static enum ggml_status ggml_metal_graph_compute_prof(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    ggml_metal_device_rsets_keep_alive(ctx->dev);
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+    if (ctx->cmd_buf_last) {
+        [ctx->cmd_buf_last waitUntilCompleted];
+        ctx->cmd_buf_last = nil;
+    }
+    double total = 0.0;
+    int s = 0;
+    while (s < gf->n_nodes) {
+        int e = s;
+        while (e < gf->n_nodes - 1 && !ggml_metal_prof_named(gf->nodes[e])) {
+            e++;
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+            ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, s, e + 1,
+                    ctx->use_concurrency, false, 0);
+            for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                const int res = ggml_metal_op_encode(ctx_op, idx);
+                if (res == 0) {
+                    break;
+                }
+                idx += res - 1;
+            }
+            ggml_metal_op_free(ctx_op);
+            [cmd_buf commit];
+            [cmd_buf waitUntilCompleted];
+            if ([cmd_buf status] != MTLCommandBufferStatusCompleted) {
+                GGML_LOG_ERROR("%s: profiled command buffer failed (status %lu)\n", __func__, (unsigned long) [cmd_buf status]);
+                return GGML_STATUS_FAILED;
+            }
+            const double dt = [cmd_buf GPUEndTime] - [cmd_buf GPUStartTime];
+            total += dt;
+            ggml_metal_prof_add(ggml_metal_prof_named(gf->nodes[e]) ? gf->nodes[e]->name : "", dt, e - s + 1);
+        }
+        s = e + 1;
+    }
+    g_prof_graphs++;
+    g_prof_total += total;
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
+    }
+
+    if (ggml_metal_prof_on() && ggml_metal_prof_decode(gf)) {   // GGML_METAL_PROF; prompt reads take the normal path
+        return ggml_metal_graph_compute_prof(ctx, gf);
     }
 
     if (gf->n_nodes == 0) {
