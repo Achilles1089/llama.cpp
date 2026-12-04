@@ -2573,7 +2573,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
-                    ggml_tensor ** inject,
+                    ggml_tensor * w_down_inject,   // [w_down | w_inject] in one weight, or null
+                    ggml_tensor ** inject,         // gets the [hc, T] scatter weights, already scaled by 1/hc
                             int   il);
 
         ggml_tensor * build_hc_combine(
