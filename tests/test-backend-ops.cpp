@@ -4527,6 +4527,7 @@ struct test_qsa_sel_mask : public test_case {
     const int64_t n_top;
     const int64_t n_tail;
     const int64_t n_tokens;
+    const std::array<int64_t, 3> mshape;   // the mask's ne[1..3] (streams in ne[3]); product == n_tokens
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4534,17 +4535,19 @@ struct test_qsa_sel_mask : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR6(type, n_kv, kpool, n_top, n_tail, n_tokens);
+        return VARS_TO_STR7(type, n_kv, kpool, n_top, n_tail, n_tokens, mshape);
     }
 
     test_qsa_sel_mask(ggml_type type = GGML_TYPE_F16, int64_t n_kv = 1024, int64_t kpool = 4, int64_t n_top = 64,
-                      int64_t n_tail = 3, int64_t n_tokens = 1)
-        : type(type), n_kv(n_kv), kpool(kpool), n_top(n_top), n_tail(n_tail), n_tokens(n_tokens) {}
+                      int64_t n_tail = 3, int64_t n_tokens = 1, std::array<int64_t, 3> mshape = {0, 1, 1})
+        : type(type), n_kv(n_kv), kpool(kpool), n_top(n_top), n_tail(n_tail), n_tokens(n_tokens),
+          mshape(mshape[0] == 0 ? std::array<int64_t, 3>{n_tokens, 1, 1} : mshape) {}
 
     int64_t n_pool() const { return n_kv / kpool + 1; }   // one padded pool past the end
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * mask = ggml_new_tensor_2d(ctx, type, n_kv, n_tokens);
+        GGML_ASSERT(mshape[0]*mshape[1]*mshape[2] == n_tokens);
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, type, n_kv, mshape[0], mshape[1], mshape[2]);
         ggml_set_name(mask, "kq_mask");
         ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool(), n_tokens);
         ggml_set_name(score, "score");
@@ -9854,6 +9857,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 33000, 4, 512, 3, 1));
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 4096, 4, 128, 3, 7));
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F32, 2050, 4, 512, 2, 5));
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 4096, 4, 128, 3, 4, {1, 1, 4}));   // 4 streams × 1 token
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 4096, 4, 128, 3, 6, {3, 1, 2}));   // 2 streams × 3 tokens
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F32, 2048, 4, 256, 2, 16, {1, 1, 16})); // the swarm: 16 streams
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 1024, 4, 64, 3, 8, {2, 2, 2}));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
