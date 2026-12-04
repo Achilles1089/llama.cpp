@@ -1805,7 +1805,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe(
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_topk_moe_f32");
+    // the register kernel (Forge, 2026-12-04) for n_expert = 32*{1,2,4,8,16,32} and top_k <= 32;
+    // GGML_METAL_TOPK_MOE_REG=0 keeps every shape on the general kernel
+    static const bool reg_on = [] { const char * e = getenv("GGML_METAL_TOPK_MOE_REG"); return !(e && atoi(e) == 0); }();
+    const int npl = n_expert / 32;
+    if (reg_on && n_expert % 32 == 0 && top_k <= 32 && (npl == 1 || npl == 2 || npl == 4 || npl == 8 || npl == 16 || npl == 32)) {
+        snprintf(base, 256, "kernel_topk_moe_f32_r%d", npl);
+    } else {
+        snprintf(base, 256, "kernel_topk_moe_f32");
+    }
     snprintf(name, 256, "%s_n_expert=%d_top_k=%d_with_norm=%d", base, n_expert, top_k, with_norm ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
