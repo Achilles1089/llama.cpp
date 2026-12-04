@@ -549,11 +549,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_sel_mask(ggm
 }
 
 // GGML_OP_QWEN4_HC_DOWN / GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04): one kernel per weight type and token group NT
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4_hc(ggml_metal_library_t lib, const ggml_tensor * op, int nt) {
+// var: hc_down's rows per threadgroup (1 = the plain name) or hc_up_pre's outputs per simdgroup (0 = the plain name)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4_hc(ggml_metal_library_t lib, const ggml_tensor * op, int nt, int var) {
     GGML_ASSERT(op->op == GGML_OP_QWEN4_HC_DOWN || op->op == GGML_OP_QWEN4_HC_UP_PRE);
     char name[256];
-    snprintf(name, 256, "kernel_qwen4_hc_%s_%s_nt%d", op->op == GGML_OP_QWEN4_HC_DOWN ? "down" : "up_pre",
-            ggml_type_name(op->src[2]->type), nt);
+    const bool down = op->op == GGML_OP_QWEN4_HC_DOWN;
+    char suffix[16] = "";
+    if (down && var > 1) {
+        snprintf(suffix, sizeof(suffix), "_r%d", var);
+    } else if (!down && var > 0) {
+        snprintf(suffix, sizeof(suffix), "_no%d", var);
+    }
+    snprintf(name, 256, "kernel_qwen4_hc_%s_%s_nt%d%s", down ? "down" : "up_pre", ggml_type_name(op->src[2]->type), nt, suffix);
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
@@ -1156,6 +1163,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
+                // GGML_METAL_Q6K_NSG=1|2|4|8 (Forge, 2026-12-04, tuning): simdgroups per threadgroup of the Q6_K mat-vec
+                static const int q6k_nsg = [] { const char * e = getenv("GGML_METAL_Q6K_NSG"); const int v = e ? atoi(e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0; }();
+                if (q6k_nsg > 0) {
+                    nsg = q6k_nsg;
+                }
                 // GGML_METAL_Q6K_NR0=4|8 (Forge, 2026-12-04): 4 or 8 rows per simdgroup (kernel_mul_mv*_q6_K_f32_r4|_r8); 2 = upstream
                 static int q6k_nr0 = -1;
                 if (q6k_nr0 < 0) {

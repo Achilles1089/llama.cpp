@@ -1553,7 +1553,10 @@ int ggml_metal_op_qwen4_hc(ggml_metal_op_t ctx, int idx) {
         const int64_t T  = s0->ne[2];
         const int     nt = ggml_metal_qwen4_hc_nt(T);
 
-        auto pipeline = ggml_metal_library_get_pipeline_qwen4_hc(ctx->lib, op, nt);
+        // GGML_QWEN4_HC_R=2|4|8 (tuning): weight rows per threadgroup of the single-token hc_down
+        static const int hc_r = [] { const char * e = getenv("GGML_QWEN4_HC_R"); const int v = e ? atoi(e) : 0; return (v == 2 || v == 4 || v == 8) ? v : 1; }();
+        const int r = nt == 1 ? hc_r : 1;
+        auto pipeline = ggml_metal_library_get_pipeline_qwen4_hc(ctx->lib, op, nt, r);
 
         ggml_metal_kargs_qwen4_hc_down args = {
             /*.n_embd =*/ (int32_t) s0->ne[0],
@@ -1577,14 +1580,17 @@ int ggml_metal_op_qwen4_hc(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 4);
 
         // v2: one threadgroup per weight row, one simdgroup per stream (hc = 4); the streams' sums meet in threadgroup memory
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(4*nt*sizeof(float), 16), 0);
-        ggml_metal_encoder_dispatch_threadgroups(enc, (int) w->ne[1], (int) ((T + nt - 1)/nt), 1, 32*4, 1, 1);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(r*4*nt*sizeof(float), 16), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((w->ne[1] + r - 1)/r), (int) ((T + nt - 1)/nt), 1, 32*4, 1, 1);
     } else {
         const int64_t T  = op->ne[1];
         const int     nt = ggml_metal_qwen4_hc_nt(T);
-        const int     no = nt <= 2 ? 4 : nt == 4 ? 2 : 1;   // outputs per simdgroup: the kernel's NO for this NT
+        // outputs per simdgroup of the single-token hc_up_pre: 2 (hcbench, 80 modules, M1 Max, warm, µs/module: NO 4 59.5/59.7
+        // → NO 2 49.9/48.3, NO 1 50.2/50.5, NO 8 79.6 — more simdgroups win). GGML_QWEN4_HC_NO=1|2|4|8 pins one (tuning).
+        static const int hc_no = [] { const char * e = getenv("GGML_QWEN4_HC_NO"); const int v = e ? atoi(e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 2; }();
+        const int     no = nt == 1 ? hc_no : nt == 2 ? 4 : nt == 4 ? 2 : 1;   // outputs per simdgroup: the kernel's NO
 
-        auto pipeline = ggml_metal_library_get_pipeline_qwen4_hc(ctx->lib, op, nt);
+        auto pipeline = ggml_metal_library_get_pipeline_qwen4_hc(ctx->lib, op, nt, nt == 1 && no != 4 ? no : 0);   // NO 4 = the plain name
 
         ggml_metal_kargs_qwen4_hc_up_pre args = {
             /*.n_embd =*/ (int32_t) op->ne[0],
