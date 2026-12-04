@@ -1129,6 +1129,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
+                // GGML_METAL_Q6K_NR0=4|8 (Forge, 2026-12-04): 4 or 8 rows per simdgroup (kernel_mul_mv*_q6_K_f32_r4|_r8); 2 = upstream
+                static int q6k_nr0 = -1;
+                if (q6k_nr0 < 0) {
+                    const char * e = getenv("GGML_METAL_Q6K_NR0");
+                    q6k_nr0 = (e && (atoi(e) == 4 || atoi(e) == 8)) ? atoi(e) : N_R0_Q6_K;
+                }
+                if (q6k_nr0 != N_R0_Q6_K) {
+                    nr0 = q6k_nr0;
+                    suffix = q6k_nr0 == 4 ? "_r4" : "_r8";
+                }
             } break;
         case GGML_TYPE_IQ2_XXS:
             {
@@ -1454,6 +1464,22 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
+                // the experts' SHORT rows (k <= 512: the down projection, two super-blocks) take more rows per simdgroup —
+                // measured on the M1 Max (Forge, 2026-12-04): 8 rows under 8 tokens (46.7 → 36.4 us), 4 rows at 8+ tokens
+                // (700 → 593 us at 16); every longer row stays at 2. GGML_METAL_Q6K_NR0_ID=2|4|8 pins one for all.
+                static int q6k_nr0 = -1;
+                if (q6k_nr0 < 0) {
+                    const char * e = getenv("GGML_METAL_Q6K_NR0_ID");
+                    q6k_nr0 = (e && (atoi(e) == 2 || atoi(e) == 4 || atoi(e) == 8)) ? atoi(e) : 0;
+                }
+                int want = q6k_nr0;
+                if (want == 0) {
+                    want = ne00 <= 512 ? (op->src[2]->ne[1] >= 8 ? 4 : 8) : N_R0_Q6_K;
+                }
+                if (want != N_R0_Q6_K) {
+                    nr0 = want;
+                    suffix = want == 4 ? "_r4" : "_r8";
+                }
             } break;
         case GGML_TYPE_IQ2_XXS:
             {

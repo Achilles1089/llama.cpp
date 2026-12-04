@@ -12199,6 +12199,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t ns : {1, 16}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1, ns, 2));
     }
+    // QWEN4_SWARM: the plain Q6_K mat-vecs of a token — the GDN in-projection (2048 → 12288), its out-projection
+    // (4096 → 2048) and the output head (2048 → 248320) — at 1 and 16 tokens
+    for (auto [m, k] : { std::pair<int64_t, int64_t>{12288, 2048}, {2048, 4096}, {248320, 2048} }) {
+        for (int64_t n : {1, 16}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        }
+    }
     // QWEN4_SWARM: the recurrent state's copies — a 2 MB row per sequence (128 x 128 x 32 f32), the gather out of the
     // cache and the copy back into it, at 1 and 16 sequences
     for (int64_t ns : {1, 16}) {
