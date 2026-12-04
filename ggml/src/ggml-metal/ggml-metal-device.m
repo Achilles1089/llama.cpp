@@ -1821,6 +1821,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->type         == GGML_TYPE_F32 &&
                 ggml_is_contiguous_rows(op->src[0]) &&
                 ggml_is_contiguous_rows(op->src[1]);
+        case GGML_OP_QSA_SEL_MASK:
+            return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                op->src[0]->type == op->type &&
+                op->src[0]->nb[0] == ggml_type_size(op->type) && op->nb[0] == ggml_type_size(op->type) &&
+                op->src[1]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_I32 && op->src[3]->type == GGML_TYPE_I32 && op->src[4]->type == GGML_TYPE_I32;
         case GGML_OP_DSV4_HC_POST:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&

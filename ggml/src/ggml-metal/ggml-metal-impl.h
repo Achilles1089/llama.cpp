@@ -1341,6 +1341,22 @@ typedef struct {
     uint64_t nb_d2;
 } ggml_metal_kargs_dsv4_hc_post;
 
+typedef struct {   // GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04)
+    int32_t  n_kv;
+    int32_t  n_pool;
+    int32_t  n_top;
+    int32_t  kpool;
+    int32_t  n_tail;
+    int32_t  ne1;
+    int32_t  ne2;
+    uint64_t nb_m1, nb_m2, nb_m3;
+    uint64_t nb_s0, nb_s1;
+    uint64_t nb_k0, nb_k1;
+    uint64_t nb_p0, nb_p1;
+    uint64_t nb_t0, nb_t1;
+    uint64_t nb_d1, nb_d2, nb_d3;
+} ggml_metal_kargs_qsa_sel_mask;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne01;

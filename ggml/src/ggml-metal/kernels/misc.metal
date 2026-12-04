@@ -772,3 +772,60 @@ kernel void kernel_dsv4_hc_post_f32(
         *(device float *) (dst + i0*args.nb_d0 + idst*args.nb_d1 + it*args.nb_d2) = result[idst];
     }
 }
+
+// GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04, the Qwen4 kernel campaign): the QSA selection mask in one dispatch.
+// One threadgroup per row: fill the row with -inf, then copy kq_mask at the member cells of every live selected pool
+// (score >= 0) and at every live tail cell (index < n_kv). Duplicate cells write the same value, so no races matter.
+template<typename T>
+kernel void kernel_qsa_sel_mask(
+        constant ggml_metal_kargs_qsa_sel_mask & args,
+        device const char * mask,
+        device const char * score,
+        device const char * topk,
+        device const char * pidx,
+        device const char * tidx,
+        device       char * dst,
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    const int t  = tgpig;
+    const int i1 = t % args.ne1;
+    const int i2 = (t / args.ne1) % args.ne2;
+    const int i3 = t / (args.ne1*args.ne2);
+
+    device const T * mrow = (device const T *) (mask + i1*args.nb_m1 + i2*args.nb_m2 + i3*args.nb_m3);
+    device       T * drow = (device       T *) (dst  + i1*args.nb_d1 + i2*args.nb_d2 + i3*args.nb_d3);
+
+    for (int c = tpitg; c < args.n_kv; c += ntg) {
+        drow[c] = T(-INFINITY);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const int n_pool_sel = args.n_top*args.kpool;
+    for (int s = tpitg; s < n_pool_sel + args.n_tail; s += ntg) {
+        int c = -1;
+        if (s < n_pool_sel) {
+            const int i = s / args.kpool;
+            const int m = s - i*args.kpool;
+            const int p = *(device const int32_t *) (topk + i*args.nb_k0 + t*args.nb_k1);
+            if (p < 0 || p >= args.n_pool) {
+                continue;
+            }
+            const float sc = *(device const float *) (score + p*args.nb_s0 + t*args.nb_s1);
+            if (!(sc >= 0.0f)) {
+                continue;
+            }
+            c = *(device const int32_t *) (pidx + m*args.nb_p0 + p*args.nb_p1);
+        } else {
+            c = *(device const int32_t *) (tidx + (s - n_pool_sel)*args.nb_t0 + t*args.nb_t1);
+        }
+        if (c >= 0 && c < args.n_kv) {
+            drow[c] = mrow[c];
+        }
+    }
+}
+
+typedef decltype(kernel_qsa_sel_mask<float>) kernel_qsa_sel_mask_t;
+
+template [[host_name("kernel_qsa_sel_mask_f32")]] kernel kernel_qsa_sel_mask_t kernel_qsa_sel_mask<float>;
+template [[host_name("kernel_qsa_sel_mask_f16")]] kernel kernel_qsa_sel_mask_t kernel_qsa_sel_mask<half>;

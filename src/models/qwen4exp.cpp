@@ -479,6 +479,17 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    // QWEN4_ABL (Forge, 2026-12-04, the kernel campaign): knock a part OUT to time it — the output is garbage, the
+    // timing real (the normal async pipeline). "moe", "gdn", "attn", "hc" in any combination. One recurrent and one
+    // attention layer stay real so their memory inputs keep a reader. Off (unset) = the graph byte for byte.
+    static const char * abl = getenv("QWEN4_ABL");
+    const bool abl_moe = abl && strstr(abl, "moe"), abl_gdn = abl && strstr(abl, "gdn");
+    const bool abl_attn = abl && strstr(abl, "attn"), abl_hc = abl && strstr(abl, "hc");
+    int keep_recr = -1, keep_attn = -1;
+    for (int i = 0; i < n_layer; ++i) {
+        if (hparams.is_recr(i)) { if (keep_recr < 0) keep_recr = i; } else if (keep_attn < 0) { keep_attn = i; }
+    }
+
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = res_hc;
 
@@ -487,7 +498,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         }
 
         ggml_tensor * inject = nullptr;
-        ggml_tensor * cur = build_hc_mix(res_hc,
+        ggml_tensor * cur = abl_hc ? ggml_cont(ctx0, ggml_view_2d(ctx0, res_hc, n_embd, res_hc->ne[2], res_hc->nb[2], 0)) : build_hc_mix(res_hc,
                 model.layers[il].hc_attn_norm,
                 model.layers[il].hc_attn_down,
                 model.layers[il].hc_attn_up,
@@ -498,24 +509,24 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, cur);
 
         if (hparams.is_recr(il)) {
-            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+            cur = (abl_gdn && il != keep_recr) ? ggml_scale(ctx0, cur, 0.0f) : build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+            cur = (abl_attn && il != keep_attn) ? ggml_scale(ctx0, cur, 0.0f) : build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
             cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
-            inject = ggml_get_rows(ctx0, inject, inp_out_ids);
+            if (inject) { inject = ggml_get_rows(ctx0, inject, inp_out_ids); }
 
             res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
             res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
         }
 
-        res_hc = build_hc_combine(res_hc, cur, inject, il);
+        res_hc = abl_hc ? ggml_add(ctx0, res_hc, ggml_reshape_3d(ctx0, cur, n_embd, 1, res_hc->ne[2])) : build_hc_combine(res_hc, cur, inject, il);
 
-        cur = build_hc_mix(res_hc,
+        cur = abl_hc ? ggml_cont(ctx0, ggml_view_2d(ctx0, res_hc, n_embd, res_hc->ne[2], res_hc->nb[2], 0)) : build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,
                 model.layers[il].hc_ffn_down,
                 model.layers[il].hc_ffn_up,
@@ -523,10 +534,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_ffn_down_inject,
                 &inject, il);
 
-        cur = build_layer_ffn(cur, il);
+        cur = abl_moe ? ggml_scale(ctx0, cur, 0.0f) : build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
 
-        res_hc = build_hc_combine(res_hc, cur, inject, il);
+        res_hc = abl_hc ? ggml_add(ctx0, res_hc, ggml_reshape_3d(ctx0, cur, n_embd, 1, res_hc->ne[2])) : build_hc_combine(res_hc, cur, inject, il);
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
@@ -862,6 +873,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
+    // QWEN4_QSA_FUSED_MASK=1 (Forge, 2026-12-04, the kernel campaign): the selection mask below in ONE op
+    // (ggml_qsa_sel_mask) instead of ~20 serial nodes — same cells, same values (test-backend-ops QSA_SEL_MASK)
+    static const bool qsa_fused_mask = [] { const char * e = getenv("QWEN4_QSA_FUSED_MASK"); return e && atoi(e) != 0; }();
+    if (qsa_fused_mask) {
+        GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+        GGML_ASSERT(kq_mask->ne[0] == inp_kpool->n_kv && kq_mask->ne[1]*kq_mask->ne[2]*kq_mask->ne[3] == n_tokens);
+        ggml_tensor * sel = ggml_qsa_sel_mask(ctx0, kq_mask, score, top_k, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
+        cb(sel, "indexer_sel", il);
+        return sel;
+    }
+
     // the top blocks, then the incomplete tail with n_kv for missing cells
     ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
             ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
@@ -988,8 +1010,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
+    // QWEN4_ABL sub-steps (Forge, 2026-12-04): "aidx" (no QSA indexer: dense attention), "aprep" (no q/k norm or
+    // MRoPE), "agate" (no sigmoid gate) — on every attention layer but the first, which keeps the kpool inputs read
+    static const char * abl_a = getenv("QWEN4_ABL");
+    int keep_a = -1;
+    for (int i = 0; i < n_layer; ++i) { if (!hparams.is_recr(i)) { keep_a = i; break; } }
+    const bool ab_on    = abl_a && il != keep_a;
+    const bool ab_idx   = ab_on && strstr(abl_a, "aidx");
+    const bool ab_prep  = ab_on && strstr(abl_a, "aprep");
+    const bool ab_gate  = ab_on && strstr(abl_a, "agate");
+
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
-    const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+    const bool qsa = !ab_idx && inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
 
@@ -1002,7 +1034,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
     cb(Qcur, "Qcur_reshaped", il);
 
-    Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+    if (!ab_prep) { Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il); }
     cb(Qcur, "Qcur_normed", il);
 
     ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
@@ -1012,7 +1044,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Vcur, "Vcur", il);
 
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+    if (!ab_prep) { Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il); }
     cb(Kcur, "Kcur_normed", il);
 
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
@@ -1025,6 +1057,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
     // Apply IMRoPE
+    if (!ab_prep) {
     Qcur = ggml_rope_multi(
             ctx0, Qcur, inp_pos, nullptr,
             n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
@@ -1036,6 +1069,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
             ext_factor, attn_factor, beta_fast, beta_slow
             );
+    } else {
+        Qcur = ggml_cont(ctx0, Qcur);   // the view of Qcur_full must reach attention contiguous
+    }
 
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
@@ -1052,10 +1088,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     }
     cb(cur, "attn_pregate", il);
 
-    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
-    cb(gate_sigmoid, "gate_sigmoid", il);
+    if (!ab_gate) {
+        ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+        cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
+        cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    }
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);

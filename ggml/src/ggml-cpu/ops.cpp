@@ -11645,6 +11645,59 @@ void ggml_compute_forward_dsv4_hc_post(
     }
 }
 
+// ggml_compute_forward_qsa_sel_mask (Forge, 2026-12-04) — the reference the Metal kernel is checked against
+
+void ggml_compute_forward_qsa_sel_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * mask  = dst->src[0];
+    const ggml_tensor * score = dst->src[1];
+    const ggml_tensor * topk  = dst->src[2];
+    const ggml_tensor * pidx  = dst->src[3];
+    const ggml_tensor * tidx  = dst->src[4];
+
+    const int64_t n_kv   = mask->ne[0];
+    const int64_t ne1    = mask->ne[1], ne2 = mask->ne[2];
+    const int64_t n_rows = mask->ne[1]*mask->ne[2]*mask->ne[3];
+    const int64_t n_pool = score->ne[0], n_top = topk->ne[0], kpool = pidx->ne[0], n_tail = tidx->ne[0];
+    const bool    f16    = dst->type == GGML_TYPE_F16;
+    const size_t  esz    = ggml_type_size(dst->type);
+
+    const ggml_fp16_t ninf_h = GGML_CPU_FP32_TO_FP16(-INFINITY);
+    const float       ninf_f = -INFINITY;
+
+    for (int64_t t = params->ith; t < n_rows; t += params->nth) {
+        const int64_t i1 = t % ne1, i2 = (t / ne1) % ne2, i3 = t / (ne1*ne2);
+        const char * mrow = (const char *) mask->data + i1*mask->nb[1] + i2*mask->nb[2] + i3*mask->nb[3];
+        char       * drow = (char       *) dst->data  + i1*dst->nb[1]  + i2*dst->nb[2]  + i3*dst->nb[3];
+        for (int64_t c = 0; c < n_kv; ++c) {
+            if (f16) { ((ggml_fp16_t *) drow)[c] = ninf_h; } else { ((float *) drow)[c] = ninf_f; }
+        }
+        for (int64_t i = 0; i < n_top; ++i) {
+            const int32_t p = *(const int32_t *) ((const char *) topk->data + i*topk->nb[0] + t*topk->nb[1]);
+            if (p < 0 || p >= n_pool) {
+                continue;
+            }
+            const float sc = *(const float *) ((const char *) score->data + p*score->nb[0] + t*score->nb[1]);
+            if (!(sc >= 0.0f)) {
+                continue;                      // an invisible pool (-inf) selects nothing
+            }
+            for (int64_t m = 0; m < kpool; ++m) {
+                const int32_t c = *(const int32_t *) ((const char *) pidx->data + m*pidx->nb[0] + p*pidx->nb[1]);
+                if (c >= 0 && c < n_kv) {
+                    memcpy(drow + c*esz, mrow + c*esz, esz);
+                }
+            }
+        }
+        for (int64_t j = 0; j < n_tail; ++j) {
+            const int32_t c = *(const int32_t *) ((const char *) tidx->data + j*tidx->nb[0] + t*tidx->nb[1]);
+            if (c >= 0 && c < n_kv) {
+                memcpy(drow + c*esz, mrow + c*esz, esz);
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_rwkv_wkv7
 
 static void ggml_compute_forward_rwkv_wkv7_f32(

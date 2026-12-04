@@ -352,6 +352,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_dsv4_hc(ctx, idx);
             } break;
+        case GGML_OP_QSA_SEL_MASK:
+            {
+                n_fuse = ggml_metal_op_qsa_sel_mask(ctx, idx);
+            } break;
         case GGML_OP_SOFT_MAX:
             {
                 n_fuse = ggml_metal_op_soft_max(ctx, idx);
@@ -1421,6 +1425,52 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
             (k->ne[2] + nkptg - 1)/nkptg,
             (q->ne[2] + nbptg - 1)/nbptg,
             q->ne[3], 32, nsg, 1);
+
+    return 1;
+}
+
+// GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04): one threadgroup per row — fill -inf, barrier, copy kq_mask at the live
+// selected cells. Replaces the ~20-node mask chain of build_qsa_sel.
+int ggml_metal_op_qsa_sel_mask(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * mask  = op->src[0];
+    const ggml_tensor * score = op->src[1];
+    const ggml_tensor * topk  = op->src[2];
+    const ggml_tensor * pidx  = op->src[3];
+    const ggml_tensor * tidx  = op->src[4];
+
+    auto pipeline = ggml_metal_library_get_pipeline_qsa_sel_mask(ctx->lib, op);
+
+    ggml_metal_kargs_qsa_sel_mask args = {
+        /*.n_kv   =*/ (int32_t) mask->ne[0],
+        /*.n_pool =*/ (int32_t) score->ne[0],
+        /*.n_top  =*/ (int32_t) topk->ne[0],
+        /*.kpool  =*/ (int32_t) pidx->ne[0],
+        /*.n_tail =*/ (int32_t) tidx->ne[0],
+        /*.ne1    =*/ (int32_t) mask->ne[1],
+        /*.ne2    =*/ (int32_t) mask->ne[2],
+        mask->nb[1], mask->nb[2], mask->nb[3],
+        score->nb[0], score->nb[1],
+        topk->nb[0], topk->nb[1],
+        pidx->nb[0], pidx->nb[1],
+        tidx->nb[0], tidx->nb[1],
+        op->nb[1], op->nb[2], op->nb[3],
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(mask),  1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(score), 2);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(topk),  3);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pidx),  4);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(tidx),  5);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),    6);
+
+    const int n_rows = (int) (mask->ne[1]*mask->ne[2]*mask->ne[3]);
+    const int nth = 256;
+    ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, 1, 1, nth, 1, 1);
 
     return 1;
 }

@@ -1095,6 +1095,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
+    "QSA_SEL_MASK",
 
     "UNARY",
 
@@ -1112,7 +1113,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1210,6 +1211,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_comb(mixes, scale, base)",
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
+    "qsa_sel_mask(kq_mask, score, top_k, pool_idxs, tail_idxs)",
 
     "unary(x)",
 
@@ -1227,7 +1229,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6580,6 +6582,35 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
         struct ggml_tensor  * gate,
         float                 scale) {
     return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
+}
+
+// ggml_qsa_sel_mask
+
+struct ggml_tensor * ggml_qsa_sel_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * kq_mask,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * tail_idxs) {
+    GGML_ASSERT(kq_mask->type == GGML_TYPE_F16 || kq_mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(score->type == GGML_TYPE_F32);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && pool_idxs->type == GGML_TYPE_I32 && tail_idxs->type == GGML_TYPE_I32);
+    const int64_t n_tokens = kq_mask->ne[1]*kq_mask->ne[2]*kq_mask->ne[3];
+    GGML_ASSERT(score->ne[1] == n_tokens && top_k->ne[1] == n_tokens && tail_idxs->ne[1] == n_tokens);
+    GGML_ASSERT(pool_idxs->ne[1] == score->ne[0]);
+    GGML_ASSERT(score->ne[2] == 1 && top_k->ne[2] == 1 && pool_idxs->ne[2] == 1 && tail_idxs->ne[2] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, kq_mask->type, GGML_MAX_DIMS, kq_mask->ne);
+
+    result->op     = GGML_OP_QSA_SEL_MASK;
+    result->src[0] = kq_mask;
+    result->src[1] = score;
+    result->src[2] = top_k;
+    result->src[3] = pool_idxs;
+    result->src[4] = tail_idxs;
+
+    return result;
 }
 
 // ggml_dsv4_hc_post

@@ -4519,6 +4519,85 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 };
 
 
+// GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04): the QSA selection mask in one op
+struct test_qsa_sel_mask : public test_case {
+    const ggml_type type;
+    const int64_t n_kv;
+    const int64_t kpool;
+    const int64_t n_top;
+    const int64_t n_tail;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QSA_SEL_MASK";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, n_kv, kpool, n_top, n_tail, n_tokens);
+    }
+
+    test_qsa_sel_mask(ggml_type type = GGML_TYPE_F16, int64_t n_kv = 1024, int64_t kpool = 4, int64_t n_top = 64,
+                      int64_t n_tail = 3, int64_t n_tokens = 1)
+        : type(type), n_kv(n_kv), kpool(kpool), n_top(n_top), n_tail(n_tail), n_tokens(n_tokens) {}
+
+    int64_t n_pool() const { return n_kv / kpool + 1; }   // one padded pool past the end
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx, type, n_kv, n_tokens);
+        ggml_set_name(mask, "kq_mask");
+        ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool(), n_tokens);
+        ggml_set_name(score, "score");
+        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * pidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool());
+        ggml_set_name(pidx, "pool_idxs");
+        ggml_tensor * tidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tail, n_tokens);
+        ggml_set_name(tidx, "tail_idxs");
+        ggml_tensor * out = ggml_qsa_sel_mask(ctx, mask, score, top_k, pidx, tidx);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "kq_mask") {
+                std::vector<float> f(ggml_nelements(t));
+                for (auto & v : f) { v = (rand() % 10 < 3) ? -INFINITY : 0.0f; }
+                if (t->type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> h(f.size());
+                    for (size_t i = 0; i < f.size(); ++i) { h[i] = ggml_fp32_to_fp16(f[i]); }
+                    ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+                } else {
+                    ggml_backend_tensor_set(t, f.data(), 0, f.size()*sizeof(float));
+                }
+            } else if (name == "score") {
+                std::vector<float> f(ggml_nelements(t));
+                for (auto & v : f) { v = (rand() % 4 == 0) ? -INFINITY : (float) (rand() % 1000) / 100.0f; }
+                ggml_backend_tensor_set(t, f.data(), 0, f.size()*sizeof(float));
+            } else if (name == "top_k") {
+                std::vector<int32_t> d(ggml_nelements(t));
+                for (auto & v : d) { v = rand() % (int) n_pool(); }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(int32_t));
+            } else if (name == "pool_idxs") {
+                std::vector<int32_t> d(ggml_nelements(t));
+                for (int64_t p = 0; p < n_pool(); ++p) {
+                    for (int64_t m = 0; m < kpool; ++m) {
+                        const int64_t c = p*kpool + m;
+                        d[p*kpool + m] = (c >= n_kv || rand() % 10 == 0) ? (int32_t) n_kv : (int32_t) c;
+                    }
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(int32_t));
+            } else if (name == "tail_idxs") {
+                std::vector<int32_t> d(ggml_nelements(t));
+                for (auto & v : d) { v = rand() % (int) (n_kv + 1); }      // n_kv = the sentinel
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
     const ggml_type type;
@@ -9770,6 +9849,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 1024, 4, 64, 3, 1));
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F32, 1024, 4, 64, 3, 1));
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 33000, 4, 512, 3, 1));
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 4096, 4, 128, 3, 7));
+    test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F32, 2050, 4, 512, 2, 5));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

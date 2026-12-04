@@ -585,6 +585,7 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        GGML_OP_QSA_SEL_MASK,
 
         GGML_OP_UNARY,
 
@@ -2725,6 +2726,19 @@ extern "C" {
     //                       + sum_src residual[i, src, t]*comb[dst, src, t]
     //   comb == NULL uses the identity: result[i, dst, t] = x[i, t]*post[dst, t] + residual[i, dst, t]
     //
+    // the QSA selection mask in ONE op (Forge, 2026-12-04, the Qwen4 kernel campaign): row t is kq_mask[:, t] at the
+    // member cells of the live selected pools and at the live tail cells, -inf everywhere else.
+    //   kq_mask   [n_kv, n1, n2, n3] F16/F32, n1*n2*n3 = n_tokens   score     [n_pool, n_tokens] F32 (live: score >= 0)
+    //   top_k     [n_top, n_tokens] I32 (pool ids)                    pool_idxs [kpool, n_pool] I32 (member cells; n_kv = none)
+    //   tail_idxs [n_tail, n_tokens] I32 (cells; n_kv = none)
+    GGML_API struct ggml_tensor * ggml_qsa_sel_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kq_mask,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * pool_idxs,
+            struct ggml_tensor  * tail_idxs);
+
     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
