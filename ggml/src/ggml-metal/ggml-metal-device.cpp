@@ -1477,9 +1477,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
-                // the experts' SHORT rows (k <= 512: the down projection, two super-blocks) take more rows per simdgroup —
-                // measured on the M1 Max (Forge, 2026-12-04): 8 rows under 8 tokens (46.7 → 36.4 us), 4 rows at 8+ tokens
-                // (700 → 593 us at 16); every longer row stays at 2. GGML_METAL_Q6K_NR0_ID=2|4|8 pins one for all.
+                // the experts take 8 rows per simdgroup, every shape and batch (Forge, 2026-12-04, the Qwen4 kernel campaign):
+                // on the M1 Max swarm (Qwen4-35B-A3B Q6_K, wave bench, live settings) 8 rows for gate, up AND down lifted
+                // 16 agents 109.8 → 120.9 t/s (4 rows: 116.3; the earlier down-only rule: no gain), 1 agent 41.9 → 42.6, greedy
+                // output bit-identical (rows per simdgroup never reorder a row's sum). GGML_METAL_Q6K_NR0_ID=2|4|8 pins one.
                 static int q6k_nr0 = -1;
                 if (q6k_nr0 < 0) {
                     const char * e = getenv("GGML_METAL_Q6K_NR0_ID");
@@ -1487,7 +1488,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 }
                 int want = q6k_nr0;
                 if (want == 0) {
-                    want = ne00 <= 512 ? (op->src[2]->ne[1] >= 8 ? 4 : 8) : N_R0_Q6_K;
+                    want = 8;
                 }
                 if (want != N_R0_Q6_K) {
                     nr0 = want;
