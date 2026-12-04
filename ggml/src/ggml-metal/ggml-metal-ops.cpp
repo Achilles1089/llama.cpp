@@ -2409,6 +2409,55 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
+    // THE STATE WRITE-BACK (Forge, 2026-12-04, the kernel campaign): a same-size copy between two CONTIGUOUS tensors of
+    // DIFFERENT shapes — the recurrent state new_state [S_v, S_v, H_v, n_seqs] into the cache's [n_embd_s, n_seqs] rows,
+    // the conv states, the PLE conv states. The shape-matched path below never took them: the per-element kernel ran the
+    // 14.7 MB write-back of 7 sequences in 1307 us (11 GB/s) on the M1 Max, 30 times a step. Both contiguous → one flat
+    // run of float4. Bit for bit the same bytes; GGML_METAL_WIDE_COPY=0 turns it off with the rest.
+    if (ggml_metal_wide_copy_on() && op->src[0]->type == op->type &&
+        (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+        ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+        ggml_nelements(op) % 4 == 0 && ggml_nelements(op) >= 1024 &&
+        ggml_metal_get_buffer_id(op->src[0]).offs % 16 == 0 && ggml_metal_get_buffer_id(op).offs % 16 == 0) {
+        auto pipe = ggml_metal_library_get_pipeline_cpy_vec4(lib, op->type);
+
+        const int64_t  n  = ggml_nelements(op);
+        const uint64_t ts = ggml_type_size(op->type);
+        const uint64_t rb = (uint64_t) n*ts;
+
+        ggml_metal_kargs_cpy args = {
+            /*.nk0  =*/ n,
+            /*.ne00 =*/ n,
+            /*.ne01 =*/ 1,
+            /*.ne02 =*/ 1,
+            /*.ne03 =*/ 1,
+            /*.nb00 =*/ ts,
+            /*.nb01 =*/ rb,
+            /*.nb02 =*/ rb,
+            /*.nb03 =*/ rb,
+            /*.ne0  =*/ n,
+            /*.ne1  =*/ 1,
+            /*.ne2  =*/ 1,
+            /*.ne3  =*/ 1,
+            /*.nb0  =*/ ts,
+            /*.nb1  =*/ rb,
+            /*.nb2  =*/ rb,
+            /*.nb3  =*/ rb,
+        };
+
+        const int nth = 256;
+        const int nw0 = (int) ((n/4 + nth*4 - 1)/(nth*4));
+
+        ggml_metal_encoder_set_pipeline(enc, pipe);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, nw0, 1, 1, nth, 1, 1);
+
+        return 1;
+    }
+
     if (ggml_metal_wide_copy_on() && op->src[0]->type == op->type &&
         (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
         ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&

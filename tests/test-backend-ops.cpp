@@ -4520,6 +4520,45 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 
 
 // GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04): the QSA selection mask in one op
+// THE STATE WRITE-BACK (Forge, 2026-12-04): the GDN result's contiguous [S, S, H, n] state view copied into [S*S*H, n]
+// rows of a bigger cache at slot `head` — same bytes, different shapes (ggml_metal_op_cpy's flat path). `pre` = the
+// output elements ahead of the state in the result (pre*4 % 16 != 0 = a misaligned source that must take the old path).
+struct test_cpy_state : public test_case {
+    const ggml_type type;
+    const int64_t S;
+    const int64_t H;
+    const int64_t n;
+    const int64_t slots;
+    const int64_t head;
+    const int64_t pre;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CPY_STATE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type, S, H, n, slots, head, pre);
+    }
+
+    test_cpy_state(ggml_type type = GGML_TYPE_F32, int64_t S = 128, int64_t H = 32, int64_t n = 7, int64_t slots = 16,
+                   int64_t head = 3, int64_t pre = 4096)
+        : type(type), S(S), H(H), n(n), slots(slots), head(head), pre(pre) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * res = ggml_new_tensor_1d(ctx, type, pre + S*S*H*n);
+        ggml_set_name(res, "result");
+        ggml_tensor * st = ggml_view_4d(ctx, res, S, S, H, n, ggml_row_size(type, S), ggml_row_size(type, S*S),
+                ggml_row_size(type, S*S*H), ggml_row_size(type, pre));
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, S*S*H, slots);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * dst = ggml_view_2d(ctx, cache, S*S*H, n, cache->nb[1], head*cache->nb[1]);
+        ggml_tensor * out = ggml_cpy(ctx, st, dst);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_QWEN4_HC_DOWN + GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04, the Qwen4 kernel campaign): the hyper-connection
 // mixer. fused = the two ops; !fused = the chain build_hc_mix builds without them, so perf mode times one against the
 // other. The output is the mixed stream next to the activated inject weights.
@@ -9927,6 +9966,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
+    // the recurrent state's write-back: the real shape at 1, 7 and 16 sequences, f16, a misaligned source (old path),
+    // a copy under 1024 elements (old path), a state not at slot 0
+    test_cases.emplace_back(new test_cpy_state(GGML_TYPE_F32, 128, 32, 7, 16, 3, 4096));
+    test_cases.emplace_back(new test_cpy_state(GGML_TYPE_F32, 128, 32, 1, 16, 15, 4096));
+    test_cases.emplace_back(new test_cpy_state(GGML_TYPE_F32, 128, 32, 16, 16, 0, 65536));
+    test_cases.emplace_back(new test_cpy_state(GGML_TYPE_F16, 64, 8, 3, 8, 2, 512));
+    test_cases.emplace_back(new test_cpy_state(GGML_TYPE_F32, 64, 8, 3, 8, 2, 3));
+    test_cases.emplace_back(new test_cpy_state(GGML_TYPE_F32, 4, 2, 3, 8, 1, 4));
     // the Qwen4 hyper-connection mixer: small shapes, every token group (13 = a full NT 8 group and a 5-token tail), the
     // real swarm shapes (2048 x 4 streams, low rank 256) at one agent and sixteen, and f16 weights
     for (int64_t T : {1, 2, 3, 8, 13}) {
@@ -12296,6 +12343,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t ns : {1, 16}) {
         test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {524288, ns, 1, 1}));
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 524288, (int) ns + 1, (int) ns));
+    }
+    // QWEN4_SWARM: the recurrent state's write-back (2 MB per sequence) at 1 and 16 sequences
+    for (int64_t ns : {1, 16}) {
+        test_cases.emplace_back(new test_cpy_state(GGML_TYPE_F32, 128, 32, ns, 16, 0, 4096*ns));
     }
     // QWEN4_SWARM: the hyper-connection mixer (two per layer), fused against the chain it replaces, at 1..16 tokens
     for (int64_t T : {1, 2, 4, 8, 16}) {
