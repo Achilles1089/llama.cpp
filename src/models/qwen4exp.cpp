@@ -875,7 +875,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // QWEN4_QSA_FUSED_MASK=1 (Forge, 2026-12-04, the kernel campaign): the selection mask below in ONE op
     // (ggml_qsa_sel_mask) instead of ~20 serial nodes — same cells, same values (test-backend-ops QSA_SEL_MASK)
-    static const bool qsa_fused_mask = [] { const char * e = getenv("QWEN4_QSA_FUSED_MASK"); return e && atoi(e) != 0; }();
+    static const bool qsa_fused_mask = [] { const char * e = getenv("QWEN4_QSA_FUSED_MASK"); return !(e && atoi(e) == 0); }();   // ON by default; =0 = the node chain
     if (qsa_fused_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
         GGML_ASSERT(kq_mask->ne[0] == inp_kpool->n_kv && kq_mask->ne[1]*kq_mask->ne[2]*kq_mask->ne[3] == n_tokens);
