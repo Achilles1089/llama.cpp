@@ -304,7 +304,9 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        // half-open ranges [p0, p1): they intersect iff p0 < cmp.p1 && cmp.p0 < p1 — a range ENDING where a previous one
+        // begins (back-to-back tensors) does not (Forge, 2026-12-05: `p1 >= cmp.p0` barriered every such pair)
+        if (mr.p0 < cmp.p1 && mr.p1 > cmp.p0) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,
