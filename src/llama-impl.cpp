@@ -1,4 +1,6 @@
 #include "llama-impl.h"
+
+#include <cstdlib>
 #include "llama-mmap.h"
 
 #include "ggml-backend.h"
@@ -21,6 +23,13 @@ struct llama_logger_state {
 static llama_logger_state g_logger_state;
 
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
+    // LLAMA_PREFETCH_ROWS=0 skips the per-ubatch MADV_WILLNEED (Forge, 2026-12-05: Qwen4 decode reads its 16 PLE rows
+    // ~0.2 ms after the advice, too soon for an async read to land, and the syscalls cost ~0.11 ms a token on the lead's
+    // critical path). Default unchanged (on).
+    static const bool enabled = [] { const char * e = getenv("LLAMA_PREFETCH_ROWS"); return !(e && atoi(e) == 0); }();
+    if (!enabled) {
+        return;
+    }
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
         return;
     }
