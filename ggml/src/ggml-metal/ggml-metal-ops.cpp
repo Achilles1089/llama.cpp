@@ -4744,6 +4744,56 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_moe_reduce(ctx, idx);
         }
+
+        // ADD_HC_POST (Forge, 2026-12-05): the block output's ADD and the identity-comb hyper-connection combine
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_HC_POST) {
+            ggml_tensor * add  = ctx->node(idx);
+            ggml_tensor * post = ctx->node(idx + n_fuse - 1);
+            const ggml_tensor * a        = add->src[0];
+            const ggml_tensor * b        = add->src[1];
+            const ggml_tensor * residual = post->src[1];
+            const ggml_tensor * pw       = post->src[2];
+
+            ggml_metal_kargs_dsv4_hc_post args = {
+                /*.n_embd   =*/ (int32_t) a->ne[0],
+                /*.n_tokens =*/ (int32_t) a->ne[1],
+                /*.nb_x0    =*/ a->nb[0],
+                /*.nb_x1    =*/ a->nb[1],
+                /*.nb_r0    =*/ residual->nb[0],
+                /*.nb_r1    =*/ residual->nb[1],
+                /*.nb_r2    =*/ residual->nb[2],
+                /*.nb_p0    =*/ pw->nb[0],
+                /*.nb_p1    =*/ pw->nb[1],
+                /*.nb_c0    =*/ b->nb[0],   // b's strides (no comb tensor in the identity-comb combine)
+                /*.nb_c1    =*/ b->nb[1],
+                /*.nb_c2    =*/ 0,
+                /*.nb_d0    =*/ post->nb[0],
+                /*.nb_d1    =*/ post->nb[1],
+                /*.nb_d2    =*/ post->nb[2],
+            };
+
+            ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(ctx->lib, "kernel_dsv4_hc_post_nocomb_add_f32");
+            if (!pipeline.pipeline) {
+                pipeline = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_dsv4_hc_post_nocomb_add_f32", "kernel_dsv4_hc_post_nocomb_add_f32", nullptr);
+            }
+
+            ggml_metal_encoder_t enc = ctx->enc;
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(a),        1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(b),        2);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(residual), 3);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pw),       4);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(post),     5);
+
+            const int n_tiles = (args.n_embd + 31)/32;
+            const int nsg = std::min(4, n_tiles);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (n_tiles + nsg - 1)/nsg, args.n_tokens, 1, 32, nsg, 1);
+
+            ctx->count_fusions(fusion);
+
+            return n_fuse;
+        }
     }
 
     ggml_tensor * op = ctx->node(idx);

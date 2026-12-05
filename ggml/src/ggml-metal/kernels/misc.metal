@@ -713,6 +713,50 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     }
 }
 
+// ADD_HC_POST (Forge, 2026-12-05, the Qwen4 kernel campaign): Qwen4's FFN output ADD (moe_out + shared expert) and the
+// hyper-connection combine after it in one kernel — x = a + b as kernel_bin's ADD, then kernel_dsv4_hc_post_nocomb_f32
+// verbatim (dst = x*post + residual per stream): one serial level fewer per layer. b's strides ride in nb_c0/nb_c1 (the
+// identity-comb combine has no comb tensor).
+kernel void kernel_dsv4_hc_post_nocomb_add_f32(
+        constant ggml_metal_kargs_dsv4_hc_post & args,
+        device const char * a,
+        device const char * b,
+        device const char * residual,
+        device const char * post,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr ushort hc = 4;
+
+    const int it = tgpig.y;
+    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
+
+    float post_lane = 0.0f;
+    if (tiisg < hc) {
+        post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+    }
+
+    float post_reg[hc];
+    FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+        post_reg[idst] = simd_shuffle(post_lane, idst);
+    }
+
+    if (i0 >= args.n_embd) {
+        return;
+    }
+
+    const float av = *(device const float *) (a + i0*args.nb_x0 + it*args.nb_x1);
+    const float bv = *(device const float *) (b + i0*args.nb_c0 + it*args.nb_c1);
+    const float xv = av + bv;
+    device const char * rb = residual + i0*args.nb_r0 + it*args.nb_r2;
+    FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+        const float rv = *(device const float *) (rb + idst*args.nb_r1);
+        *(device float *) (dst + i0*args.nb_d0 + idst*args.nb_d1 + it*args.nb_d2) = xv*post_reg[idst] + rv;
+    }
+}
+
 kernel void kernel_dsv4_hc_post_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
