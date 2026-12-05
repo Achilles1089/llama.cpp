@@ -1171,6 +1171,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
+    // the output gate depends only on Qcur_full: put it in the graph HERE (Forge, 2026-12-05), so it runs beside the q/k
+    // prep instead of as two serial steps after attention (same ops, same inputs — the graph order only)
+    ggml_tensor * gate_sigmoid = nullptr;
+    if (!ab_gate) {
+        gate_sigmoid = ggml_sigmoid(ctx0, gate);
+        cb(gate_sigmoid, "gate_sigmoid", il);
+        ggml_build_forward_expand(gf, gate_sigmoid);
+    }
+
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
     // Apply IMRoPE
@@ -1206,9 +1215,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_pregate", il);
 
     if (!ab_gate) {
-        ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
-        cb(gate_sigmoid, "gate_sigmoid", il);
-
         cur = ggml_mul(ctx0, cur, gate_sigmoid);
     }
     cb(cur, "attn_gated", il);
