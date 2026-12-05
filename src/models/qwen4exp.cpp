@@ -1091,20 +1091,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, n_sel, kq_scale, il);
+    // the cell list build_qsa_sel made for this layer rides on the attention node itself: build_attn_mha attaches it
+    // before it expands the graph — attached after, the walk never visits the list (2026-12-04: computed nowhere, read
+    // uninitialized: greedy changed, and a 64k bench hung the GPU)
+    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, n_sel, kq_scale, il, qsa_list);
     cb(cur, "kqv_out", il);
-
-    // the cell list build_qsa_sel made for this layer goes onto the FLASH_ATTN_EXT node under the output reshape
-    if (qsa_list) {
-        ggml_tensor * fa = cur;
-        while (fa && (fa->op == GGML_OP_RESHAPE || fa->op == GGML_OP_VIEW || fa->op == GGML_OP_CONT || fa->op == GGML_OP_PERMUTE)) {
-            fa = fa->src[0];
-        }
-        if (fa && fa->op == GGML_OP_FLASH_ATTN_EXT && fa->src[3] == sel) {
-            ggml_flash_attn_ext_set_idx(fa, qsa_list);
-        }
-        qsa_list = nullptr;
-    }
+    qsa_list = nullptr;
 
     // the rotation is its own inverse, so undo it on the value side of the output
     if (inp->self_v_rot) {
