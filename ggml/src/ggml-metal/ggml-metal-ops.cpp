@@ -6301,7 +6301,9 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_top_k_radix(lib, op);
+    // radix select v2 (kernels/argsort.metal) by default; GGML_METAL_TOPK_V1=1 = the upstream v1 (the A/B)
+    static const bool topk_v1 = getenv("GGML_METAL_TOPK_V1") != nullptr;
+    auto pipeline = ggml_metal_library_get_pipeline_top_k_radix(lib, op, topk_v1);
 
     // one workgroup per row; radix-select the k-th largest value
     const int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
@@ -6317,11 +6319,12 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
         /*.top_k =*/ (int32_t) op->ne[0],
     };
 
-    // shared memory: 256-entry histogram + bucket/above scalars + output counter
-    const size_t smem_histo  = GGML_PAD(256*sizeof(uint32_t), 16);
-    const size_t smem_bucket = GGML_PAD(    sizeof(uint32_t), 16);
-    const size_t smem_above  = GGML_PAD(    sizeof(uint32_t), 16);
-    const size_t smem_out    = GGML_PAD(    sizeof(uint32_t), 16);
+    // shared memory (radix select v2, kernels/argsort.metal TOPK_*): the 2048-bin histogram, the 4096-entry candidate
+    // list, 32 simdgroup sums + 8 results, 2 counters
+    const size_t smem_histo  = GGML_PAD((topk_v1 ?  256 : 2048)*sizeof(uint32_t), 16);
+    const size_t smem_bucket = GGML_PAD((topk_v1 ?    1 : 4096)*sizeof(uint32_t), 16);
+    const size_t smem_above  = GGML_PAD((topk_v1 ?    1 :   40)*sizeof(uint32_t), 16);
+    const size_t smem_out    = GGML_PAD((topk_v1 ?    1 :    2)*sizeof(uint32_t), 16);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
