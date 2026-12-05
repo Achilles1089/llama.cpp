@@ -1069,6 +1069,44 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
+// Q8_0 mat-vec shape (Forge, 2026-12-04, the Qwen4 kernel campaign). Both knobs keep every output bit:
+//  - rows per simdgroup (2 -> 4 | 8): a row's sum is the same loop over the same blocks by the same lanes;
+//  - simdgroups: the kernel splits a row's blocks over its NSG simdgroups, 8 blocks per simdgroup per turn (block ib to
+//    simdgroup ib/8 on the first turn), so a row of nb <= 8*NSG blocks is ONE turn; when nb <= 8*(NSG-1) (k <= 768 — the
+//    experts' and the shared expert's down, k = 512) the simdgroups past ceil(nb/8) never load a block and only add +0.0
+//    to the reduction (their slots are zeroed anyway) — trimming them keeps every sum bit for bit.
+// GGML_METAL_Q8_0_NR0=2|4|8 (plain) and GGML_METAL_Q8_0_NR0_ID=2|4|8 (experts) pin the rows; GGML_METAL_Q8_0_TRIM=0|1.
+static int q8_0_env(const char * name, int dflt) {
+    const char * e = getenv(name);
+    if (e == nullptr) {
+        return dflt;
+    }
+    return atoi(e);
+}
+
+static void ggml_metal_q8_0_mv_shape(int64_t ne00, bool id, int & nsg, int & nr0, size_t & smem, const char *& suffix) {
+    static const int env_nr0    = q8_0_env("GGML_METAL_Q8_0_NR0",    0);
+    static const int env_nr0_id = q8_0_env("GGML_METAL_Q8_0_NR0_ID", 0);
+    static const int env_trim   = q8_0_env("GGML_METAL_Q8_0_TRIM",  -1);
+
+    nsg = N_SG_Q8_0;
+    nr0 = N_R0_Q8_0;
+
+    const int want = id ? env_nr0_id : env_nr0;
+    if (want == 4 || want == 8) {
+        nr0 = want;
+        suffix = want == 4 ? "_r4" : "_r8";
+    }
+
+    const int64_t nb = ne00/32; // Q8_0 blocks of 32
+    const bool trim = env_trim < 0 ? false : env_trim != 0;
+    if (trim && nb <= 8*(N_SG_Q8_0 - 1)) {
+        nsg = (int) std::max<int64_t>(1, (nb + 7)/8);
+    }
+
+    smem = 32*sizeof(float)*nr0;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1140,9 +1178,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
-                nr0 = N_R0_Q8_0;
-                smem = 32*sizeof(float)*N_R0_Q8_0;
+                ggml_metal_q8_0_mv_shape(ne00, false, nsg, nr0, smem, suffix);
             } break;
         case GGML_TYPE_MXFP4:
             {
@@ -1480,9 +1516,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
-                nr0 = N_R0_Q8_0;
-                smem = 32*sizeof(float)*N_R0_Q8_0;
+                ggml_metal_q8_0_mv_shape(ne00, true, nsg, nr0, smem, suffix);
             } break;
         case GGML_TYPE_MXFP4:
             {

@@ -12524,6 +12524,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {524288, ns, 1, 1}));
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 524288, (int) ns + 1, (int) ns));
     }
+    // QWEN4_LEAD (bench only, 2026-12-04): the Studio lead's Q8_0 mat-vecs of a token — the GDN in-projection
+    // (2048 -> 12288), attention q (2048 -> 8192), k/v and the shared expert's gate/up (2048 -> 512), the GDN and attention
+    // out-projections (4096 -> 2048), the shared expert's down (512 -> 2048), the output head (2048 -> 248320) — and the
+    // experts (256, 8 used; gate or up 2048 -> 512, down 512 -> 2048), at 1 and 2 tokens (the lead's two slots)
+    for (auto [m, k] : { std::pair<int64_t, int64_t>{12288, 2048}, {8192, 2048}, {512, 2048}, {2048, 4096}, {2048, 512}, {248320, 2048} }) {
+        for (int64_t n : {1, 2}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        }
+    }
+    for (int64_t n : {1, 2}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+    }
     // QWEN4_FA (bench only, 2026-12-04): Qwen4's attention — head dim 256, 2 KV heads x 8 query heads each, q8_0 K/V
     // as cache views, masked — at decode (1), a short prompt step (13) and a swarm step (16), 256 .. 32k keys
     for (int64_t kv : {256, 1024, 4096, 32768}) {
