@@ -1357,6 +1357,28 @@ typedef struct {   // GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04)
     uint64_t nb_d1, nb_d2, nb_d3;
 } ggml_metal_kargs_qsa_sel_mask;
 
+typedef struct {   // GGML_OP_QSA_SEL_IDX (Forge, 2026-12-04)
+    int32_t  n_kv;
+    int32_t  n_pool;
+    int32_t  n_top;
+    int32_t  kpool;
+    int32_t  n_tail;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  n_kv_max;
+    int32_t  n_out;
+    int32_t  pad0;
+    uint64_t nb_m1, nb_m2, nb_m3;
+    uint64_t nb_s0, nb_s1;
+    uint64_t nb_k0, nb_k1;
+    uint64_t nb_p0, nb_p1;
+    uint64_t nb_t0, nb_t1;
+    uint64_t nb_d1, nb_d2, nb_d3;
+} ggml_metal_kargs_qsa_sel_idx;
+
+#define OP_QSA_SEL_IDX_CAP 4096   // candidates a row may hold (the sparse FA path takes n_kv_max <= 4096)
+#define OP_QSA_SEL_IDX_BITMAP 245760   // cells the threadgroup bitmap covers (7680 words = 30 KB of threadgroup memory)
+
 typedef struct {   // GGML_OP_QWEN4_HC_DOWN (Forge, 2026-12-04)
     int32_t  n_embd;
     int32_t  n_lo;

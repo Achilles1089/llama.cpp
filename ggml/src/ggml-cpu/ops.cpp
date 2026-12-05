@@ -11784,6 +11784,69 @@ void ggml_compute_forward_qsa_sel_mask(
     }
 }
 
+// ggml_compute_forward_qsa_sel_idx (Forge, 2026-12-04) — the reference the Metal kernel is checked against: the cells
+// where ggml_compute_forward_qsa_sel_mask's row would be finite, ascending, at most n_kv_max, then -1
+void ggml_compute_forward_qsa_sel_idx(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * mask  = dst->src[0];
+    const ggml_tensor * score = dst->src[1];
+    const ggml_tensor * topk  = dst->src[2];
+    const ggml_tensor * pidx  = dst->src[3];
+    const ggml_tensor * tidx  = dst->src[4];
+
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 0);
+
+    const int64_t n_kv   = mask->ne[0];
+    const int64_t ne1    = mask->ne[1], ne2 = mask->ne[2];
+    const int64_t n_rows = mask->ne[1]*mask->ne[2]*mask->ne[3];
+    const int64_t n_pool = score->ne[0], n_top = topk->ne[0], kpool = pidx->ne[0], n_tail = tidx->ne[0];
+    const int64_t n_out  = dst->ne[0];
+    const bool    f16    = mask->type == GGML_TYPE_F16;
+
+    std::vector<int32_t> cells;
+    cells.reserve(n_top*kpool + n_tail);
+
+    for (int64_t t = params->ith; t < n_rows; t += params->nth) {
+        const int64_t i1 = t % ne1, i2 = (t / ne1) % ne2, i3 = t / (ne1*ne2);
+        const char * mrow = (const char *) mask->data + i1*mask->nb[1] + i2*mask->nb[2] + i3*mask->nb[3];
+        int32_t    * drow = (int32_t    *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+        auto finite_at = [&](int32_t c) {
+            const float v = f16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mrow)[c]) : ((const float *) mrow)[c];
+            return std::isfinite(v);
+        };
+        cells.clear();
+        for (int64_t i = 0; i < n_top; ++i) {
+            const int32_t p = *(const int32_t *) ((const char *) topk->data + i*topk->nb[0] + t*topk->nb[1]);
+            if (p < 0 || p >= n_pool) {
+                continue;
+            }
+            const float sc = *(const float *) ((const char *) score->data + p*score->nb[0] + t*score->nb[1]);
+            if (!(sc >= 0.0f)) {
+                continue;
+            }
+            for (int64_t m = 0; m < kpool; ++m) {
+                const int32_t c = *(const int32_t *) ((const char *) pidx->data + m*pidx->nb[0] + p*pidx->nb[1]);
+                if (c >= 0 && c < n_kv && finite_at(c)) {
+                    cells.push_back(c);
+                }
+            }
+        }
+        for (int64_t j = 0; j < n_tail; ++j) {
+            const int32_t c = *(const int32_t *) ((const char *) tidx->data + j*tidx->nb[0] + t*tidx->nb[1]);
+            if (c >= 0 && c < n_kv && finite_at(c)) {
+                cells.push_back(c);
+            }
+        }
+        std::sort(cells.begin(), cells.end());
+        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+        const int64_t n = std::min<int64_t>((int64_t) cells.size(), n_kv_max);
+        for (int64_t i = 0; i < n_out; ++i) {
+            drow[i] = i < n ? cells[i] : -1;
+        }
+    }
+}
+
 // ggml_compute_forward_rwkv_wkv7
 
 static void ggml_compute_forward_rwkv_wkv7_f32(

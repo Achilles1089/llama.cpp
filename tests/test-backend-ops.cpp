@@ -4715,6 +4715,98 @@ struct test_qsa_sel_mask : public test_case {
     }
 };
 
+// GGML_OP_QSA_SEL_IDX (Forge, 2026-12-04): the selection as an ascending cell list — the same inputs as QSA_SEL_MASK
+// (duplicate pools, sentinel cells, -inf scores and masked cells all happen), n_kv_max = every candidate (n_sel)
+struct test_qsa_sel_idx : public test_qsa_sel_mask {
+    using test_qsa_sel_mask::test_qsa_sel_mask;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QSA_SEL_IDX";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_ASSERT(mshape[0]*mshape[1]*mshape[2] == n_tokens);
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, type, n_kv, mshape[0], mshape[1], mshape[2]);
+        ggml_set_name(mask, "kq_mask");
+        ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool(), n_tokens);
+        ggml_set_name(score, "score");
+        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * pidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool());
+        ggml_set_name(pidx, "pool_idxs");
+        ggml_tensor * tidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tail, n_tokens);
+        ggml_set_name(tidx, "tail_idxs");
+        ggml_tensor * out = ggml_qsa_sel_idx(ctx, mask, score, top_k, pidx, tidx, (int) (n_top*kpool + n_tail), 32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// FLASH_ATTN_EXT over a QSA selection with the precomputed cell list attached (Forge, 2026-12-04): the backend that takes
+// the list must give what the mask alone gives (the CPU ignores the list). Qwen4's decode shape: head 256, 16 heads on 2
+// KV heads, q8_0 or f16 K/V.
+struct test_fa_qsa_idx : public test_qsa_sel_mask {
+    const ggml_type kv_type;
+    const bool      attach;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FA_QSA_IDX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(kv_type, n_kv, kpool, n_top, n_tail, n_tokens, attach);
+    }
+
+    test_fa_qsa_idx(ggml_type kv_type, int64_t n_kv, int64_t n_top, int64_t n_tokens, bool attach)
+        : test_qsa_sel_mask(GGML_TYPE_F16, n_kv, 4, n_top, 3, n_tokens), kv_type(kv_type), attach(attach) {}
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t D = 256, H = 16, HKV = 2;
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tokens, 1, 1);
+        ggml_set_name(mask, "kq_mask");
+        ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool(), n_tokens);
+        ggml_set_name(score, "score");
+        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * pidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool());
+        ggml_set_name(pidx, "pool_idxs");
+        ggml_tensor * tidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tail, n_tokens);
+        ggml_set_name(tidx, "tail_idxs");
+        const int n_sel = (int) (n_top*kpool + n_tail);
+        ggml_tensor * sel = ggml_qsa_sel_mask(ctx, mask, score, top_k, pidx, tidx);
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_tokens, H, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, kv_type, D, n_kv, HKV, 1);
+        ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, kv_type, D, n_kv, HKV, 1);
+        ggml_set_name(v, "v");
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, q, k, v, sel, 1.0f/16.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(fa, n_sel);
+        ggml_prec_set_acc(fa, GGML_PREC_F32);
+        if (attach) {
+            ggml_flash_attn_ext_set_idx(fa, ggml_qsa_sel_idx(ctx, mask, score, top_k, pidx, tidx, n_sel, 32));
+        }
+        ggml_set_name(fa, "out");
+        return fa;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_qsa_sel_mask::initialize_tensors(ctx);   // the selection inputs; q/k/v below
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "q" || name == "k" || name == "v") {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
     const ggml_type type;
@@ -9993,6 +10085,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 4096, 4, 128, 3, 6, {3, 1, 2}));   // 2 streams × 3 tokens
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F32, 2048, 4, 256, 2, 16, {1, 1, 16})); // the swarm: 16 streams
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 1024, 4, 64, 3, 8, {2, 2, 2}));
+    // the cell list: the mask cases again, then the real decode shape (2051 cells of 33k), streams, a short context
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 1024, 4, 64, 3, 1));
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F32, 1024, 4, 64, 3, 1));
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 33000, 4, 512, 3, 1));
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 4096, 4, 128, 3, 7));
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F32, 2050, 4, 512, 2, 5));
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 4096, 4, 128, 3, 4, {1, 1, 4}));
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F32, 2048, 4, 256, 2, 16, {1, 1, 16}));
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 300, 4, 64, 3, 1));
+    // attention over the selection: with the list attached and without, q8_0 and f16 K/V
+    for (ggml_type kvt : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (bool att : {true, false}) {
+            test_cases.emplace_back(new test_fa_qsa_idx(kvt, 1024, 64, 1, att));
+            test_cases.emplace_back(new test_fa_qsa_idx(kvt, 33000, 512, 1, att));
+        }
+    }
+    test_cases.emplace_back(new test_fa_qsa_idx(GGML_TYPE_Q8_0, 4096, 128, 3, true));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

@@ -343,6 +343,15 @@ static int64_t qwen4_hc_fused_max() {
     return v;
 }
 
+// THE QSA CELL LIST switch (Forge, 2026-12-04): QWEN4_QSA_IDX=0 leaves the attention to scan the selection mask itself
+static bool qwen4_qsa_idx() {
+    static const bool v = [] {
+        const char * e = getenv("QWEN4_QSA_IDX");
+        return !(e && atoi(e) == 0);
+    }();
+    return v;
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
@@ -857,6 +866,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         int                                     il) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
+    qsa_list = nullptr;
+
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
@@ -899,6 +910,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
+    // QWEN4_ABL "ascore" (Forge, 2026-12-04, the long-context profile): the context-sized part knocked out — no pooled-key
+    // gather, no indexer q, no lightning scores, no top-k over n_pool; the first n_top_pool pools are picked (constant
+    // scores, an argsort of a short ramp), so the mask and the attention still see a valid selection of n_sel cells
+    {
+        static const char * abl_s = getenv("QWEN4_ABL");
+        int keep_s = -1;
+        for (int i = 0; i < n_layer; ++i) { if (!hparams.is_recr(i)) { keep_s = i; break; } }
+        if (abl_s && il != keep_s && strstr(abl_s, "ascore")) {
+            const int64_t n_top = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+            ggml_tensor * score_c = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pool, n_tokens), 0.0f);
+            ggml_tensor * ramp = ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) n_top, 1.0f), n_top, 1);
+            ramp = ggml_repeat_4d(ctx0, ramp, n_top, n_tokens, 1, 1);
+            ggml_tensor * top_c = ggml_argsort(ctx0, ramp, GGML_SORT_ORDER_ASC);   // [n_top, n_tokens] = 0 .. n_top-1
+            GGML_ASSERT(kpool*n_top + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+            ggml_tensor * sel_c = ggml_qsa_sel_mask(ctx0, kq_mask, score_c, top_c, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
+            cb(sel_c, "indexer_sel", il);
+            return sel_c;
+        }
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -930,6 +961,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         GGML_ASSERT(kq_mask->ne[0] == inp_kpool->n_kv && kq_mask->ne[1]*kq_mask->ne[2]*kq_mask->ne[3] == n_tokens);
         ggml_tensor * sel = ggml_qsa_sel_mask(ctx0, kq_mask, score, top_k, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
         cb(sel, "indexer_sel", il);
+        // THE QSA CELL LIST (Forge, 2026-12-04, his note: the main model lives at 26k+): the same selection as an ascending
+        // cell list for the attention, which otherwise scans the whole mask row per layer (one threadgroup, O(n_kv): +41/75/
+        // 148 us per layer at 32k/64k/128k on the M1 Max). A hint like n_kv_max — the mask stays the truth; the length is
+        // the Metal vec kernel's padded n_kv_max (32-cell blocks), and a backend that disagrees ignores the list.
+        if (qwen4_qsa_idx()) {
+            qsa_list = ggml_qsa_sel_idx(ctx0, kq_mask, score, top_k, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                    (int) inp_kpool->n_sel, 32);
+            cb(qsa_list, "indexer_sel_idx", il);
+        }
         return sel;
     }
 
@@ -1033,12 +1073,38 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     GGML_ASSERT(ggml_are_same_shape(sel, kq_mask));
     cb(sel, "kq_mask_qsa", il);
 
+    // QWEN4_ABL "afa" (Forge, 2026-12-04, the long-context profile): FLASH_ATTN_EXT knocked out — the cache writes and the
+    // QSA selection still run (sel is expanded), the output is zeros; every QSA layer but the first
+    {
+        static const char * abl_f = getenv("QWEN4_ABL");
+        int keep_f = -1;
+        for (int i = 0; i < n_layer; ++i) { if (!hparams.is_recr(i)) { keep_f = i; break; } }
+        if (abl_f && il != keep_f && strstr(abl_f, "afa")) {
+            ggml_build_forward_expand(gf, sel);
+            ggml_tensor * z = ggml_scale(ctx0, ggml_cont_2d(ctx0, q_cur, q_cur->ne[0]*q_cur->ne[1], q_cur->ne[2]), 0.0f);
+            cb(z, "kqv_out", il);
+            return z;
+        }
+    }
+
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
+
+    // the cell list build_qsa_sel made for this layer goes onto the FLASH_ATTN_EXT node under the output reshape
+    if (qsa_list) {
+        ggml_tensor * fa = cur;
+        while (fa && (fa->op == GGML_OP_RESHAPE || fa->op == GGML_OP_VIEW || fa->op == GGML_OP_CONT || fa->op == GGML_OP_PERMUTE)) {
+            fa = fa->src[0];
+        }
+        if (fa && fa->op == GGML_OP_FLASH_ATTN_EXT && fa->src[3] == sel) {
+            ggml_flash_attn_ext_set_idx(fa, qsa_list);
+        }
+        qsa_list = nullptr;
+    }
 
     // the rotation is its own inverse, so undo it on the value side of the output
     if (inp->self_v_rot) {

@@ -830,6 +830,162 @@ typedef decltype(kernel_qsa_sel_mask<float>) kernel_qsa_sel_mask_t;
 template [[host_name("kernel_qsa_sel_mask_f32")]] kernel kernel_qsa_sel_mask_t kernel_qsa_sel_mask<float>;
 template [[host_name("kernel_qsa_sel_mask_f16")]] kernel kernel_qsa_sel_mask_t kernel_qsa_sel_mask<half>;
 
+// GGML_OP_QSA_SEL_IDX (Forge, 2026-12-04): the same selection as kernel_qsa_sel_mask, written as the CELL LIST that
+// FLASH_ATTN_EXT's sparse path would scan out of that mask — so the attention skips its O(n_kv) scan. One threadgroup per
+// row. Up to OP_QSA_SEL_IDX_BITMAP cells: every live candidate (pool member of a live selected pool, live tail cell, finite
+// in kq_mask) sets its bit in a threadgroup bitmap (duplicates fold), then each thread counts a contiguous run of words,
+// a prefix scan gives the offsets, and the set bits go out ascending — a few us at any length. Past that, the candidates
+// are bitonic-sorted in threadgroup memory instead (O(n_sel log n_sel), ~60 us on the M1 Max). At most n_kv_max cells are
+// written, then -1 up to n_out.
+template<typename T>
+kernel void kernel_qsa_sel_idx(
+        constant ggml_metal_kargs_qsa_sel_idx & args,
+        device const char * mask,
+        device const char * score,
+        device const char * topk,
+        device const char * pidx,
+        device const char * tidx,
+        device       char * dst,
+        threadgroup int  * cand  [[threadgroup(0)]],
+        threadgroup int  * scan  [[threadgroup(1)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    const int t  = tgpig;
+    const int i1 = t % args.ne1;
+    const int i2 = (t / args.ne1) % args.ne2;
+    const int i3 = t / (args.ne1*args.ne2);
+
+    device const T * mrow = (device const T *) (mask + i1*args.nb_m1 + i2*args.nb_m2 + i3*args.nb_m3);
+    device   int32_t * drow = (device int32_t *) (dst + i1*args.nb_d1 + i2*args.nb_d2 + i3*args.nb_d3);
+
+    const bool bitmap = args.n_kv <= OP_QSA_SEL_IDX_BITMAP;
+    const int  nw     = (args.n_kv + 31)/32;
+
+    threadgroup atomic_int  * cnt   = (threadgroup atomic_int  *) (scan + 32);
+    threadgroup atomic_uint * words = (threadgroup atomic_uint *) cand;
+    if (tpitg == 0) {
+        atomic_store_explicit(cnt, 0, memory_order_relaxed);
+    }
+    if (bitmap) {
+        for (int w = tpitg; w < nw; w += ntg) {
+            atomic_store_explicit(&words[w], 0u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 1. the live candidates: bits (bitmap) or list slots in any order (sort)
+    const int n_pool_sel = args.n_top*args.kpool;
+    for (int s = tpitg; s < n_pool_sel + args.n_tail; s += ntg) {
+        int c = -1;
+        if (s < n_pool_sel) {
+            const int i = s / args.kpool;
+            const int mm = s - i*args.kpool;
+            const int p = *(device const int32_t *) (topk + i*args.nb_k0 + t*args.nb_k1);
+            if (p < 0 || p >= args.n_pool) {
+                continue;
+            }
+            const float sc = *(device const float *) (score + p*args.nb_s0 + t*args.nb_s1);
+            if (!(sc >= 0.0f)) {
+                continue;
+            }
+            c = *(device const int32_t *) (pidx + mm*args.nb_p0 + p*args.nb_p1);
+        } else {
+            c = *(device const int32_t *) (tidx + (s - n_pool_sel)*args.nb_t0 + t*args.nb_t1);
+        }
+        if (c >= 0 && c < args.n_kv && isfinite((float) mrow[c])) {
+            if (bitmap) {
+                atomic_fetch_or_explicit(&words[c >> 5], 1u << (c & 31), memory_order_relaxed);
+            } else {
+                const int pos = atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed);
+                if (pos < OP_QSA_SEL_IDX_CAP) {
+                    cand[pos] = c;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. sort path: ascending (bitonic, P a power of two) — the bitmap path is ordered by construction
+    const int n = bitmap ? nw : min(atomic_load_explicit(cnt, memory_order_relaxed), OP_QSA_SEL_IDX_CAP);
+    if (!bitmap) {
+        int P = 1;
+        while (P < n) {
+            P <<= 1;
+        }
+        for (int i = n + tpitg; i < P; i += ntg) {
+            cand[i] = INT_MAX;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k = 2; k <= P; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tpitg; i < P; i += ntg) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const int a = cand[i];
+                        const int b = cand[ixj];
+                        if ((a > b) == ((i & k) == 0)) {
+                            cand[i]   = b;
+                            cand[ixj] = a;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    // 3. each thread takes a contiguous run (bitmap words, or sorted entries), counts what it keeps (set bits, or first
+    //    occurrences), and a threadgroup prefix scan of those counts gives every run its output offset
+    const int per = (n + ntg - 1)/ntg;
+    const int r0  = min((int) tpitg*per, n);
+    const int r1  = min(r0 + per, n);
+    int keep = 0;
+    for (int i = r0; i < r1; ++i) {
+        if (bitmap) {
+            keep += popcount(atomic_load_explicit(&words[i], memory_order_relaxed));
+        } else if (i == 0 || cand[i] != cand[i - 1]) {
+            keep++;
+        }
+    }
+    const int incl = simd_prefix_inclusive_sum(keep);
+    if (tiisg == 31) {
+        scan[sgitg] = incl;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int base = incl - keep;
+    for (ushort g = 0; g < sgitg; ++g) {
+        base += scan[g];
+    }
+    int total = 0;
+    for (ushort g = 0; g < (ntg + 31)/32; ++g) {
+        total += scan[g];
+    }
+    int w = base;
+    for (int i = r0; i < r1 && w < args.n_kv_max; ++i) {
+        if (bitmap) {
+            uint bits = atomic_load_explicit(&words[i], memory_order_relaxed);
+            while (bits != 0u && w < args.n_kv_max) {
+                const int b = ctz(bits);
+                drow[w++] = i*32 + b;
+                bits &= bits - 1u;
+            }
+        } else if (i == 0 || cand[i] != cand[i - 1]) {
+            drow[w++] = cand[i];
+        }
+    }
+    for (int i = min(total, args.n_kv_max) + tpitg; i < args.n_out; i += ntg) {
+        drow[i] = -1;
+    }
+}
+
+typedef decltype(kernel_qsa_sel_idx<float>) kernel_qsa_sel_idx_t;
+
+template [[host_name("kernel_qsa_sel_idx_f32")]] kernel kernel_qsa_sel_idx_t kernel_qsa_sel_idx<float>;
+template [[host_name("kernel_qsa_sel_idx_f16")]] kernel kernel_qsa_sel_idx_t kernel_qsa_sel_idx<half>;
+
 // the mixer's weight loads: half4 converts natively; bf16 rides as ushort4 and widens by a shift (bf16 is the top half of
 // an f32) — the M1 has no native bfloat, and Metal's bfloat4 conversion cost hc_up_pre 40% of its time
 static inline float4 qwen4_hc_w4(half4 v)   { return float4(v); }

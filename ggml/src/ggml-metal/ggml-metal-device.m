@@ -1839,6 +1839,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[1]->ne[0] == 128 || op->src[1]->ne[0] == 256) &&
                 op->src[0]->nb[0] == 4 && op->src[1]->nb[0] == 4 && op->src[2]->nb[0] == 2 &&
                 op->src[1]->nb[1] % 16 == 0 && op->src[2]->nb[1] % 8 == 0;
+        case GGML_OP_QSA_SEL_IDX:
+            // every candidate must fit the threadgroup list, or the kept cells could differ from the CPU's
+            return has_simdgroup_reduction && op->type == GGML_TYPE_I32 &&
+                (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
+                op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) && ggml_is_contiguous_rows(op) &&
+                op->src[1]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_I32 && op->src[3]->type == GGML_TYPE_I32 && op->src[4]->type == GGML_TYPE_I32 &&
+                op->src[2]->ne[0]*op->src[3]->ne[0] + op->src[4]->ne[0] <= OP_QSA_SEL_IDX_CAP;
         case GGML_OP_QSA_SEL_MASK:
             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                 op->src[0]->type == op->type &&

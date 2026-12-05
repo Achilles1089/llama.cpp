@@ -588,6 +588,7 @@ extern "C" {
         GGML_OP_QSA_SEL_MASK,
         GGML_OP_QWEN4_HC_DOWN,
         GGML_OP_QWEN4_HC_UP_PRE,
+        GGML_OP_QSA_SEL_IDX,
 
         GGML_OP_UNARY,
 
@@ -2516,6 +2517,13 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // THE QSA CELL LIST (Forge, 2026-12-04): the finite entries of the mask rows, precomputed — I32
+    // [n_kv_max_padded, ne31, ne32, ne33], ascending cell ids, -1 padded (see ggml_qsa_sel_idx). A backend hint like
+    // n_kv_max: the mask stays the truth (a backend may ignore the list), so the list must match the mask exactly.
+    GGML_API void ggml_flash_attn_ext_set_idx(
+            struct ggml_tensor * a,
+            struct ggml_tensor * idx);
+
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
@@ -2740,6 +2748,20 @@ extern "C" {
             struct ggml_tensor  * top_k,
             struct ggml_tensor  * pool_idxs,
             struct ggml_tensor  * tail_idxs);
+
+    // the same selection as a CELL LIST (Forge, 2026-12-04): row t = the cells where ggml_qsa_sel_mask's row t is finite,
+    // ascending, at most n_kv_max of them, then -1 up to GGML_PAD(n_kv_max, pad) → I32 [GGML_PAD(n_kv_max, pad), n1, n2, n3]
+    // (n1..n3 = kq_mask's). O(n_sel) per row where the mask's own scan is O(n_kv): FLASH_ATTN_EXT takes it as a hint
+    // (ggml_flash_attn_ext_set_idx) and skips its scan of the mask.
+    GGML_API struct ggml_tensor * ggml_qsa_sel_idx(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kq_mask,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * pool_idxs,
+            struct ggml_tensor  * tail_idxs,
+            int                   n_kv_max,
+            int                   pad);
 
     // THE QWEN4 HYPER-CONNECTION MIXER in two ops (Forge, 2026-12-04, the kernel campaign; was ~6 kernels a mix + 2 a combine)
     //   ggml_qwen4_hc_down:   x [n_embd, hc, T] F32 · w_norm [n_embd, hc] F32 · w [hc*n_embd, n_lo + hc] (BF16/F16/F32)

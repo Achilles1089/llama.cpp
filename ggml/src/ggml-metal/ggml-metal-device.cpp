@@ -548,6 +548,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_sel_mask(ggm
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_sel_idx(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_QSA_SEL_IDX);
+    char name[256];
+    snprintf(name, 256, "kernel_qsa_sel_idx_%s", ggml_type_name(op->src[0]->type));
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    return res;
+}
+
 // GGML_OP_QWEN4_HC_DOWN / GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04): one kernel per weight type and token group NT
 // var: hc_down's rows per threadgroup (1 = the plain name) or hc_up_pre's outputs per simdgroup (0 = the plain name)
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4_hc(ggml_metal_library_t lib, const ggml_tensor * op, int nt, int var) {

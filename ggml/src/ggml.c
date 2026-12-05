@@ -1098,6 +1098,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QSA_SEL_MASK",
     "QWEN4_HC_DOWN",
     "QWEN4_HC_UP_PRE",
+    "QSA_SEL_IDX",
 
     "UNARY",
 
@@ -1115,7 +1116,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,6 +1217,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qsa_sel_mask(kq_mask, score, top_k, pool_idxs, tail_idxs)",
     "qwen4_hc_down(x, w_norm, w)",
     "qwen4_hc_up_pre(xn, lo, w_up)",
+    "qsa_sel_idx(kq_mask, score, top_k, pool_idxs, tail_idxs)",
 
     "unary(x)",
 
@@ -1233,7 +1235,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5595,6 +5597,15 @@ void ggml_flash_attn_ext_set_n_kv_max(
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
+void ggml_flash_attn_ext_set_idx(
+        struct ggml_tensor * a,
+        struct ggml_tensor * idx) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(idx == NULL || idx->type == GGML_TYPE_I32);
+
+    a->src[5] = idx;
+}
+
 void ggml_flash_attn_ext_add_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {
@@ -6671,6 +6682,41 @@ struct ggml_tensor * ggml_qsa_sel_mask(
     struct ggml_tensor * result = ggml_new_tensor(ctx, kq_mask->type, GGML_MAX_DIMS, kq_mask->ne);
 
     result->op     = GGML_OP_QSA_SEL_MASK;
+    result->src[0] = kq_mask;
+    result->src[1] = score;
+    result->src[2] = top_k;
+    result->src[3] = pool_idxs;
+    result->src[4] = tail_idxs;
+
+    return result;
+}
+
+// ggml_qsa_sel_idx
+
+struct ggml_tensor * ggml_qsa_sel_idx(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * kq_mask,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * tail_idxs,
+        int                   n_kv_max,
+        int                   pad) {
+    GGML_ASSERT(kq_mask->type == GGML_TYPE_F16 || kq_mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(score->type == GGML_TYPE_F32);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && pool_idxs->type == GGML_TYPE_I32 && tail_idxs->type == GGML_TYPE_I32);
+    const int64_t n_tokens = kq_mask->ne[1]*kq_mask->ne[2]*kq_mask->ne[3];
+    GGML_ASSERT(score->ne[1] == n_tokens && top_k->ne[1] == n_tokens && tail_idxs->ne[1] == n_tokens);
+    GGML_ASSERT(pool_idxs->ne[1] == score->ne[0]);
+    GGML_ASSERT(score->ne[2] == 1 && top_k->ne[2] == 1 && pool_idxs->ne[2] == 1 && tail_idxs->ne[2] == 1);
+    GGML_ASSERT(n_kv_max > 0 && pad > 0);
+
+    const int64_t ne[4] = { GGML_PAD(n_kv_max, pad), kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, GGML_MAX_DIMS, ne);
+
+    ggml_set_op_params_i32(result, 0, n_kv_max);
+
+    result->op     = GGML_OP_QSA_SEL_IDX;
     result->src[0] = kq_mask;
     result->src[1] = score;
     result->src[2] = top_k;

@@ -2586,6 +2586,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         // set by build_hc_mix: the inject weights it handed over are already 2·sigmoid'ed (the fused mixer)
         bool hc_inject_act = false;
 
+        // set by build_qsa_sel, taken by build_attn_qsa in the same layer: the selection as a cell list (THE QSA CELL LIST)
+        ggml_tensor * qsa_list = nullptr;
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,

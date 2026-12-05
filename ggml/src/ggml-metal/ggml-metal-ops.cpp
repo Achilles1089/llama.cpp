@@ -356,6 +356,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_qsa_sel_mask(ctx, idx);
             } break;
+        case GGML_OP_QSA_SEL_IDX:
+            {
+                n_fuse = ggml_metal_op_qsa_sel_idx(ctx, idx);
+            } break;
         case GGML_OP_QWEN4_HC_DOWN:
         case GGML_OP_QWEN4_HC_UP_PRE:
             {
@@ -1527,6 +1531,59 @@ int ggml_metal_op_qsa_sel_mask(ggml_metal_op_t ctx, int idx) {
 
     const int n_rows = (int) (mask->ne[1]*mask->ne[2]*mask->ne[3]);
     const int nth = 256;
+    ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+// GGML_OP_QSA_SEL_IDX (Forge, 2026-12-04): one threadgroup per row — candidates, bitonic sort, dedupe, write, pad
+int ggml_metal_op_qsa_sel_idx(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * mask  = op->src[0];
+    const ggml_tensor * score = op->src[1];
+    const ggml_tensor * topk  = op->src[2];
+    const ggml_tensor * pidx  = op->src[3];
+    const ggml_tensor * tidx  = op->src[4];
+
+    auto pipeline = ggml_metal_library_get_pipeline_qsa_sel_idx(ctx->lib, op);
+
+    ggml_metal_kargs_qsa_sel_idx args = {
+        /*.n_kv     =*/ (int32_t) mask->ne[0],
+        /*.n_pool   =*/ (int32_t) score->ne[0],
+        /*.n_top    =*/ (int32_t) topk->ne[0],
+        /*.kpool    =*/ (int32_t) pidx->ne[0],
+        /*.n_tail   =*/ (int32_t) tidx->ne[0],
+        /*.ne1      =*/ (int32_t) mask->ne[1],
+        /*.ne2      =*/ (int32_t) mask->ne[2],
+        /*.n_kv_max =*/ ggml_get_op_params_i32(op, 0),
+        /*.n_out    =*/ (int32_t) op->ne[0],
+        /*.pad0     =*/ 0,
+        mask->nb[1], mask->nb[2], mask->nb[3],
+        score->nb[0], score->nb[1],
+        topk->nb[0], topk->nb[1],
+        pidx->nb[0], pidx->nb[1],
+        tidx->nb[0], tidx->nb[1],
+        op->nb[1], op->nb[2], op->nb[3],
+    };
+
+    const int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(mask),  1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(score), 2);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(topk),  3);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pidx),  4);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(tidx),  5);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),    6);
+    // the bitmap (n_kv <= OP_QSA_SEL_IDX_BITMAP) or the sort list, whichever this row takes
+    const size_t smem_list = mask->ne[0] <= OP_QSA_SEL_IDX_BITMAP ? ((mask->ne[0] + 31)/32)*sizeof(uint32_t) : OP_QSA_SEL_IDX_CAP*sizeof(int32_t);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(smem_list, 16), 0);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 48*sizeof(int32_t), 1);   // 32 simdgroup sums + the counter
+
+    const int n_rows = (int) (mask->ne[1]*mask->ne[2]*mask->ne[3]);
     ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, 1, 1, nth, 1, 1);
 
     return 1;
@@ -4274,7 +4331,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         const bool has_kvpad = !use_sparse && ne11 % ncpsg != 0;
 
-        if (use_sparse) {
+        // THE QSA CELL LIST (Forge, 2026-12-04): a precomputed list (ggml_flash_attn_ext_set_idx, I32 [n_kv_max_padded,
+        // ne31, ne32, ne33] contiguous) replaces the scan below — the index kernel reads every mask entry (O(n_kv), one
+        // threadgroup per row: +41/75/148 us per layer at 32k/64k/128k on the M1 Max). The mask stays bound for the values.
+        const ggml_tensor * idx_pre = op->src[5];
+        const bool use_idx_pre = use_sparse && idx_pre && idx_pre->type == GGML_TYPE_I32 && ggml_is_contiguous(idx_pre) &&
+            idx_pre->ne[0] == n_kv_max_padded && idx_pre->ne[1] == ne31 && idx_pre->ne[2] == ne32 && idx_pre->ne[3] == ne33;
+        if (use_idx_pre) {
+            bid_idx = ggml_metal_get_buffer_id(idx_pre);
+        }
+
+        if (use_sparse && !use_idx_pre) {
             assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
 
             GGML_ASSERT(ne30 == ne11);
