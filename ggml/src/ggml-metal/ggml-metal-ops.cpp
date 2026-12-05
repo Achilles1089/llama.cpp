@@ -1650,7 +1650,9 @@ int ggml_metal_op_qwen4_hc(ggml_metal_op_t ctx, int idx) {
         const int     nt = ggml_metal_qwen4_hc_nt(T);
         // outputs per simdgroup of the single-token hc_up_pre: 2 (hcbench, 80 modules, M1 Max, warm, µs/module: NO 4 59.5/59.7
         // → NO 2 49.9/48.3, NO 1 50.2/50.5, NO 8 79.6 — more simdgroups win). GGML_QWEN4_HC_NO=1|2|4|8 pins one (tuning).
-        static const int hc_no = [] { const char * e = getenv("GGML_QWEN4_HC_NO"); const int v = e ? atoi(e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 2; }();
+        // THE LEAD'S BRANCH (Forge, 2026-12-04): 1 here — the M1 Ultra's 64 cores take one output per simdgroup best (live5 window:
+        // short 62.52/62.61 → 63.08/63.25, +0.9%); the swarm's M1 Max keeps 2. Exact either way: NO only regroups outputs.
+        static const int hc_no = [] { const char * e = getenv("GGML_QWEN4_HC_NO"); const int v = e ? atoi(e) : 0; return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 1; }();
         const int     no = nt == 1 ? hc_no : nt == 2 ? 4 : nt == 4 ? 2 : 1;   // outputs per simdgroup: the kernel's NO
 
         auto pipeline = ggml_metal_library_get_pipeline_qwen4_hc(ctx->lib, op, nt, nt == 1 && no != 4 ? no : 0);   // NO 4 = the plain name
