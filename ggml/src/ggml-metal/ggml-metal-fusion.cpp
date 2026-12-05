@@ -1267,6 +1267,13 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
             break;
         }
 
+        // the RAW span (views included) must fit as well: the group returned below is capped at GGML_METAL_FUSION_MAX raw
+        // nodes, and a capped group cuts the last pattern in two (Forge, 2026-12-05: GLU_MV (2) + MOE_REDUCE (MUL, 8
+        // VIEWs, 7 ADDs) = 18 raw nodes, cut at 16 — the reorder then split the reduce and it ran as separate ADDs)
+        if (idxs[i_f + len - 1] - idx + 1 > GGML_METAL_FUSION_MAX) {
+            break;
+        }
+
         total += len;
         i_f += len;
     }
