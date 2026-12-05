@@ -10160,6 +10160,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 4096, 4, 128, 3, 4, {1, 1, 4}));
     test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F32, 2048, 4, 256, 2, 16, {1, 1, 16}));
     test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 300, 4, 64, 3, 1));
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 600000, 4, 512, 3, 1));   // three bitmap segments
+    test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 245761, 4, 512, 3, 2));   // a segment edge
     // attention over the selection: with the list attached and without, q8_0 and f16 K/V
     for (ggml_type kvt : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (bool att : {true, false}) {

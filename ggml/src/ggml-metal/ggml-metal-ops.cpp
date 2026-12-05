@@ -1585,8 +1585,8 @@ int ggml_metal_op_qsa_sel_idx(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pidx),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(tidx),  5);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),    6);
-    // the bitmap (n_kv <= OP_QSA_SEL_IDX_BITMAP) or the sort list, whichever this row takes
-    const size_t smem_list = mask->ne[0] <= OP_QSA_SEL_IDX_BITMAP ? ((mask->ne[0] + 31)/32)*sizeof(uint32_t) : OP_QSA_SEL_IDX_CAP*sizeof(int32_t);
+    // the segment bitmap: one segment's words (a row of more than OP_QSA_SEL_IDX_BITMAP cells reuses it segment by segment)
+    const size_t smem_list = ((std::min<int64_t>(mask->ne[0], OP_QSA_SEL_IDX_BITMAP) + 31)/32)*sizeof(uint32_t);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(smem_list, 16), 0);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, 48*sizeof(int32_t), 1);   // 32 simdgroup sums + the counter
 
