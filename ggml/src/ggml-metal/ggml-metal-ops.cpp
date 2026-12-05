@@ -1535,9 +1535,10 @@ int ggml_metal_op_qsa_sel_mask(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(tidx),  5);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),    6);
 
-    const int n_rows = (int) (mask->ne[1]*mask->ne[2]*mask->ne[3]);
+    const int n_rows   = (int) (mask->ne[1]*mask->ne[2]*mask->ne[3]);
+    const int n_chunks = (int) ((mask->ne[0] + 4095)/4096);   // kernels/misc.metal QSA_SEL_MASK_CHUNK
     const int nth = 256;
-    ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, 1, 1, nth, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, n_chunks, 1, nth, 1, 1);
 
     return 1;
 }

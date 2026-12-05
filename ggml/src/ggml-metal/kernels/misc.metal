@@ -776,6 +776,7 @@ kernel void kernel_dsv4_hc_post_f32(
 // GGML_OP_QSA_SEL_MASK (Forge, 2026-12-04, the Qwen4 kernel campaign): the QSA selection mask in one dispatch.
 // One threadgroup per row: fill the row with -inf, then copy kq_mask at the member cells of every live selected pool
 // (score >= 0) and at every live tail cell (index < n_kv). Duplicate cells write the same value, so no races matter.
+#define QSA_SEL_MASK_CHUNK 4096
 template<typename T>
 kernel void kernel_qsa_sel_mask(
         constant ggml_metal_kargs_qsa_sel_mask & args,
@@ -785,10 +786,12 @@ kernel void kernel_qsa_sel_mask(
         device const char * pidx,
         device const char * tidx,
         device       char * dst,
-        uint   tgpig[[threadgroup_position_in_grid]],
-        ushort tpitg[[thread_position_in_threadgroup]],
-        ushort   ntg[[threads_per_threadgroup]]) {
-    const int t  = tgpig;
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg3[[thread_position_in_threadgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const ushort tpitg = tpitg3.x;
+    const ushort ntg   = ntg3.x;
+    const int t  = tgpig.x;
     const int i1 = t % args.ne1;
     const int i2 = (t / args.ne1) % args.ne2;
     const int i3 = t / (args.ne1*args.ne2);
@@ -796,7 +799,11 @@ kernel void kernel_qsa_sel_mask(
     device const T * mrow = (device const T *) (mask + i1*args.nb_m1 + i2*args.nb_m2 + i3*args.nb_m3);
     device       T * drow = (device       T *) (dst  + i1*args.nb_d1 + i2*args.nb_d2 + i3*args.nb_d3);
 
-    for (int c = tpitg; c < args.n_kv; c += ntg) {
+    // (Forge, 2026-12-04, overnight) a row is cut into chunks of QSA_SEL_MASK_CHUNK cells, one threadgroup each: it fills
+    // its chunk with -inf, then writes the selected cells that fall inside it — the one-threadgroup fill was O(n_kv)
+    const int c0 = tgpig.y*QSA_SEL_MASK_CHUNK;
+    const int c1 = min(c0 + QSA_SEL_MASK_CHUNK, args.n_kv);
+    for (int c = c0 + tpitg; c < c1; c += ntg) {
         drow[c] = T(-INFINITY);
     }
     threadgroup_barrier(mem_flags::mem_device);
@@ -819,7 +826,7 @@ kernel void kernel_qsa_sel_mask(
         } else {
             c = *(device const int32_t *) (tidx + (s - n_pool_sel)*args.nb_t0 + t*args.nb_t1);
         }
-        if (c >= 0 && c < args.n_kv) {
+        if (c >= c0 && c < c1) {
             drow[c] = mrow[c];
         }
     }
