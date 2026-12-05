@@ -303,7 +303,17 @@ static bool ggml_metal_fusion_check_mv_hc_post(
     const ggml_tensor * mm   = nodes[0];
     const ggml_tensor * post = nodes[1];
 
-    if (mm->op != GGML_OP_MUL_MAT || post->op != GGML_OP_DSV4_HC_POST || post->src[0] != mm || post->src[3] != nullptr) {
+    if (mm->op != GGML_OP_MUL_MAT || post->op != GGML_OP_DSV4_HC_POST || post->src[3] != nullptr) {
+        return false;
+    }
+
+    // the combine reads the projection directly or through ONE reshape (Qwen4's GDN block reshapes its output to
+    // [n_embd, n_tokens]); a reshape of the contiguous projection is the same bytes
+    const ggml_tensor * x = post->src[0];
+    const bool via_reshape = x != mm;
+    if (via_reshape && !(x->op == GGML_OP_RESHAPE && x->src[0] == mm && ggml_is_contiguous(mm) &&
+                         node_idxs[idx] + 1 < gf->n_nodes && gf->nodes[node_idxs[idx] + 1] == x &&
+                         node_idxs[idx] + 2 == node_idxs[idx + 1])) {
         return false;
     }
     if (mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
@@ -317,11 +327,20 @@ static bool ggml_metal_fusion_check_mv_hc_post(
         return false;
     }
 
-    const int raw_idxs[2] = { node_idxs[idx], node_idxs[idx + 1] };
-    const ggml_op ops[2]  = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_POST };
-    const int outputs[1]  = { raw_idxs[1] };
-    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 2, ops, outputs, 1)) {
-        return false;
+    if (via_reshape) {
+        const int raw_idxs[3] = { node_idxs[idx], node_idxs[idx] + 1, node_idxs[idx + 1] };
+        const ggml_op ops[3]  = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_POST };
+        const int outputs[1]  = { raw_idxs[2] };
+        if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 3, ops, outputs, 1)) {
+            return false;
+        }
+    } else {
+        const int raw_idxs[2] = { node_idxs[idx], node_idxs[idx + 1] };
+        const ggml_op ops[2]  = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_POST };
+        const int outputs[1]  = { raw_idxs[1] };
+        if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 2, ops, outputs, 1)) {
+            return false;
+        }
     }
 
     if (mode == GGML_METAL_FUSION_STRUCTURAL) {
@@ -940,6 +959,7 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
 static const std::vector<ggml_op> ops_norm_mul_gate = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_add_hc_post   = { GGML_OP_ADD, GGML_OP_DSV4_HC_POST };
 static const std::vector<ggml_op> ops_mv_hc_post    = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_POST };
+static const std::vector<ggml_op> ops_mv_r_hc_post  = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_POST };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,       ops_norm_mul,               {},     false, ggml_metal_fusion_check_norm },
@@ -972,6 +992,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL_GATE,  ops_norm_mul_gate,          {},     true,  ggml_metal_fusion_check_norm_mul_gate },
     { GGML_METAL_FUSION_ADD_HC_POST,    ops_add_hc_post,            {},     true,  ggml_metal_fusion_check_add_hc_post },
     { GGML_METAL_FUSION_MV_HC_POST,     ops_mv_hc_post,             {},     true,  ggml_metal_fusion_check_mv_hc_post },
+    { GGML_METAL_FUSION_MV_HC_POST,     ops_mv_r_hc_post,           {},     true,  ggml_metal_fusion_check_mv_hc_post },
 };
 
 // ---- alloc deps -----------------------------------------------------------
