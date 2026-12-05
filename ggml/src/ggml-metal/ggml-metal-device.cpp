@@ -1075,6 +1075,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 //    simdgroup ib/8 on the first turn), so a row of nb <= 8*NSG blocks is ONE turn; when nb <= 8*(NSG-1) (k <= 768 — the
 //    experts' and the shared expert's down, k = 512) the simdgroups past ceil(nb/8) never load a block and only add +0.0
 //    to the reduction (their slots are zeroed anyway) — trimming them keeps every sum bit for bit.
+// Defaults, measured on the M1 Ultra (test-backend-ops perf, the lead's Qwen4 Q8_0 shapes, lead parked, 2026-12-04 23:50):
+//  - k <= 768 (trimmed): 8 rows — the experts' down (2048 x 512, 8 used) 39.8 -> 21.7 us at 1 token, 76.8 -> 39.0 at 2;
+//    the shared expert's down (plain) 8.2/7.6 -> 6.1 (trim alone; rows flat);
+//  - plain, 4096 <= rows < 65536: 4 rows — the GDN in-projection (12288 x 2048) 39.7/37.9 -> 34.4, attention q
+//    (8192 x 2048) 27.9/27.2 -> 24.9; the output head (248,320 rows) stays at 2 (713 us; 8 rows: 746);
+//  - experts, k > 768: 4 rows — gate/up (512 x 2048) flat at 1 token, 33.4 -> 28.9 at 2.
 // GGML_METAL_Q8_0_NR0=2|4|8 (plain) and GGML_METAL_Q8_0_NR0_ID=2|4|8 (experts) pin the rows; GGML_METAL_Q8_0_TRIM=0|1.
 static int q8_0_env(const char * name, int dflt) {
     const char * e = getenv(name);
@@ -1084,24 +1090,39 @@ static int q8_0_env(const char * name, int dflt) {
     return atoi(e);
 }
 
-static void ggml_metal_q8_0_mv_shape(int64_t ne00, bool id, int & nsg, int & nr0, size_t & smem, const char *& suffix) {
+static void ggml_metal_q8_0_mv_shape(int64_t ne00, int64_t ne01, bool id, int & nsg, int & nr0, size_t & smem, const char *& suffix) {
     static const int env_nr0    = q8_0_env("GGML_METAL_Q8_0_NR0",    0);
     static const int env_nr0_id = q8_0_env("GGML_METAL_Q8_0_NR0_ID", 0);
     static const int env_trim   = q8_0_env("GGML_METAL_Q8_0_TRIM",  -1);
 
-    nsg = N_SG_Q8_0;
-    nr0 = N_R0_Q8_0;
+    const int64_t nb   = ne00/32; // Q8_0 blocks of 32
+    const bool    trim = (env_trim < 0 ? true : env_trim != 0) && nb <= 8*(N_SG_Q8_0 - 1);
 
-    const int want = id ? env_nr0_id : env_nr0;
-    if (want == 4 || want == 8) {
-        nr0 = want;
-        suffix = want == 4 ? "_r4" : "_r8";
+    nsg = N_SG_Q8_0;
+    if (trim) {
+        nsg = (int) std::max<int64_t>(1, (nb + 7)/8);
     }
 
-    const int64_t nb = ne00/32; // Q8_0 blocks of 32
-    const bool trim = env_trim < 0 ? false : env_trim != 0;
-    if (trim && nb <= 8*(N_SG_Q8_0 - 1)) {
-        nsg = (int) std::max<int64_t>(1, (nb + 7)/8);
+    int want = id ? env_nr0_id : env_nr0;
+    if (want != 2 && want != 4 && want != 8) {
+        if (nb <= 8*(N_SG_Q8_0 - 1)) {
+            want = 8;
+        } else if (id) {
+            want = 4;
+        } else {
+            want = (ne01 >= 4096 && ne01 < 65536) ? 4 : 2;
+        }
+    }
+
+    // the kernel reads all its rows before the write guard: only take more rows when they tile the matrix
+    while (want > N_R0_Q8_0 && ne01 % want != 0) {
+        want /= 2;
+    }
+
+    nr0 = N_R0_Q8_0;
+    if (want != N_R0_Q8_0) {
+        nr0 = want;
+        suffix = want == 4 ? "_r4" : "_r8";
     }
 
     smem = 32*sizeof(float)*nr0;
@@ -1178,7 +1199,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                ggml_metal_q8_0_mv_shape(ne00, false, nsg, nr0, smem, suffix);
+                ggml_metal_q8_0_mv_shape(ne00, ne01, false, nsg, nr0, smem, suffix);
             } break;
         case GGML_TYPE_MXFP4:
             {
@@ -1516,7 +1537,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q8_0:
             {
-                ggml_metal_q8_0_mv_shape(ne00, true, nsg, nr0, smem, suffix);
+                ggml_metal_q8_0_mv_shape(ne00, ne01, true, nsg, nr0, smem, suffix);
             } break;
         case GGML_TYPE_MXFP4:
             {
