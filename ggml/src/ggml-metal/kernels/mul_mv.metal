@@ -626,6 +626,143 @@ kernel void kernel_mul_mv_q8_0_f32_r8(
     kernel_mul_mv_q8_0_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// ---- MV_HC_POST (Forge, 2026-12-05, the Qwen4 kernel campaign) ----------------------------------------------------------
+// A block's out-projection (Q8_0 mat-vec, one row) and the identity-comb hyper-connection combine after it in one kernel:
+// kernel_mul_mv_q8_0_f32_impl<NR0> verbatim up to the reduction (helper_mv_reduce_and_write's), then the lane that would
+// write row r writes the combine instead — dst[r][c] = y[r]*post[c] + residual[r][c] for the HC streams, exactly as
+// kernel_dsv4_hc_post_nocomb_f32 — one serial level fewer per block. hc = 4 (Qwen4).
+template<short NR0>
+void kernel_mul_mv_q8_0_hcpost_f32_impl(
+        ggml_metal_kargs_mul_mv args,
+        constant ggml_metal_kargs_dsv4_hc_post & hp,
+        device const char * src0,
+        device const char * src1,
+        device const char * residual,
+        device const char * post,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+    constexpr short hc = 4;
+
+    const int nb = args.ne00/QK8_0;
+
+    const int r0 = tgpig.x*NR0;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset1 = r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+    device const float * y = (device const float *) (src1 + offset1);
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+
+        ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NQ);
+    const short il = tiisg%(NW/NQ);
+
+    const int ib0 = sgitg*NQ + ix;
+
+    float yl[NQ];
+
+    device const float * yb = y + ib0*QK8_0 + il*NQ;
+
+    for (int ib = ib0; ib < nb; ib += NSG*NQ) {
+        for (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq*ax[row][ib].d;
+        }
+
+        yb += NSG*NQ*QK8_0;
+    }
+
+    // helper_mv_reduce_and_write<NR0>'s reduction
+    threadgroup float * shmem_f32[NR0];
+
+    for (short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *) shmem + NW*row;
+
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the combine, token it = r1 (the mat-vec's src1 row)
+    const int it = r1;
+
+    for (short row = 0; row < NR0 && r0 + row < args.ne01; ++row) {
+        float tot = simd_sum(shmem_f32[row][tiisg]);
+
+        if (tiisg == 0 && sgitg == 0) {
+            const int i0 = r0 + row;
+            const float xv = tot;
+            device const char * rb = residual + i0*hp.nb_r0 + it*hp.nb_r2;
+            FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+                const float pv = *(device const float *) (post + idst*hp.nb_p0 + it*hp.nb_p1);
+                const float rv = *(device const float *) (rb + idst*hp.nb_r1);
+                *(device float *) (dst + i0*hp.nb_d0 + idst*hp.nb_d1 + it*hp.nb_d2) = xv*pv + rv;
+            }
+        }
+    }
+}
+
+#define HCPOST_Q8_0(NAME, NR0)                                                                                                 \
+[[host_name(NAME)]]                                                                                                           \
+kernel void kernel_mul_mv_q8_0_hcpost_f32_r##NR0(                                                                             \
+        constant ggml_metal_kargs_mul_mv & args,                                                                              \
+        constant ggml_metal_kargs_dsv4_hc_post & hp,                                                                          \
+        device const char * src0,                                                                                             \
+        device const char * src1,                                                                                             \
+        device const char * residual,                                                                                         \
+        device const char * post,                                                                                             \
+        device       char * dst,                                                                                              \
+        threadgroup  char * shmem [[threadgroup(0)]],                                                                         \
+        uint3  tgpig[[threadgroup_position_in_grid]],                                                                         \
+        ushort tiisg[[thread_index_in_simdgroup]],                                                                            \
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {                                                                     \
+    kernel_mul_mv_q8_0_hcpost_f32_impl<NR0>(args, hp, src0, src1, residual, post, dst, shmem, tgpig, tiisg, sgitg);          \
+}
+
+HCPOST_Q8_0("kernel_mul_mv_q8_0_hcpost_f32",    2)
+HCPOST_Q8_0("kernel_mul_mv_q8_0_hcpost_f32_r4", 4)
+HCPOST_Q8_0("kernel_mul_mv_q8_0_hcpost_f32_r8", 8)
+
 // mat-vec kernel processing in chunks of float4
 // chpb - chunks per quantization block
 template<short r1ptg, typename q_t, short chpb, void (*deq_t4)(device const q_t *, short, thread float4 &) >

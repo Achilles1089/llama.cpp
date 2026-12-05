@@ -1719,6 +1719,49 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     return res;
 }
 
+// MV_HC_POST (Forge, 2026-12-05): the Q8_0 mat-vec whose rows go straight into the identity-comb HC combine — the plain
+// mat-vec's own shape for this op (rows per simdgroup, simdgroups, trim)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_hcpost(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_MUL_MAT && op->src[0]->type == GGML_TYPE_Q8_0);
+
+    const ggml_metal_pipeline_with_params mv = ggml_metal_library_get_pipeline_mul_mv(lib, op);
+
+    GGML_ASSERT(mv.nr0 == 2 || mv.nr0 == 4 || mv.nr0 == 8);
+    const char * suffix = mv.nr0 == 4 ? "_r4" : mv.nr0 == 8 ? "_r8" : "";
+
+    const int16_t ne12 = (int16_t) op->src[1]->ne[2];
+    const int16_t r2   = (int16_t) (op->src[1]->ne[2]/op->src[0]->ne[2]);
+    const int16_t r3   = (int16_t) (op->src[1]->ne[3]/op->src[0]->ne[3]);
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_mul_mv_q8_0_hcpost_f32%s", suffix);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d", base, mv.nsg, ne12, r2, r3);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, mv.nsg, FC_MUL_MV + 0);
+        ggml_metal_cv_set_int16(cv, ne12,   FC_MUL_MV + 2);
+        ggml_metal_cv_set_int16(cv, r2,     FC_MUL_MV + 3);
+        ggml_metal_cv_set_int16(cv, r3,     FC_MUL_MV + 4);
+        ggml_metal_cv_set_bool (cv, false,  FC_MUL_MV + 5);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = mv.nr0;
+    res.nr1  = mv.nr1;
+    res.nsg  = mv.nsg;
+    res.smem = 32*sizeof(float)*mv.nr0;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous_1(op->src[0]));

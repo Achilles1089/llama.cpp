@@ -280,6 +280,63 @@ static bool ggml_metal_fusion_check_add_hc_post(
     return !ggml_metal_fusion_overlap(post, a) && !ggml_metal_fusion_overlap(post, b);
 }
 
+// MV_HC_POST (Forge, 2026-12-05): a block's out-projection (Q8_0 mat-vec of ONE row) read only by an identity-comb
+// DSV4_HC_POST — the combine in the mat-vec's epilogue (kernel_mul_mv_q8_0_hcpost_f32). GGML_METAL_MV_HC_POST=0 = off.
+static bool ggml_metal_fusion_check_mv_hc_post(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * e = getenv("GGML_METAL_MV_HC_POST");
+        enabled = (e == nullptr || atoi(e) != 0) ? 1 : 0;
+    }
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * mm   = nodes[0];
+    const ggml_tensor * post = nodes[1];
+
+    if (mm->op != GGML_OP_MUL_MAT || post->op != GGML_OP_DSV4_HC_POST || post->src[0] != mm || post->src[3] != nullptr) {
+        return false;
+    }
+    if (mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+        ggml_is_transposed(mm->src[0]) || ggml_is_transposed(mm->src[1]) ||
+        mm->src[1]->ne[1] != 1 || mm->src[1]->ne[2] != 1 || mm->src[1]->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor * residual = post->src[1];
+    const ggml_tensor * pw       = post->src[2];
+    if (residual->type != GGML_TYPE_F32 || residual->ne[1] != 4 || pw->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const int raw_idxs[2] = { node_idxs[idx], node_idxs[idx + 1] };
+    const ggml_op ops[2]  = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_POST };
+    const int outputs[1]  = { raw_idxs[1] };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 2, ops, outputs, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    if (ggml_metal_op_mul_mat_use_mma(mm) || !mm->src[1]->data || !residual->data || !pw->data || !post->data) {
+        return false;
+    }
+
+    // every threadgroup reads the whole input row: the combine's output must not overlap it (nor the weights read once)
+    return !ggml_metal_fusion_overlap(post, mm->src[1]) && !ggml_metal_fusion_overlap(post, pw) &&
+        (post->data == residual->data || !ggml_metal_fusion_overlap(post, residual));
+}
+
 // SSM_CONV + UNARY (silu)
 static bool ggml_metal_fusion_check_ssm_conv_silu(
         const ggml_metal_fusion       * fusion,
@@ -882,6 +939,7 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
 
 static const std::vector<ggml_op> ops_norm_mul_gate = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_add_hc_post   = { GGML_OP_ADD, GGML_OP_DSV4_HC_POST };
+static const std::vector<ggml_op> ops_mv_hc_post    = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_POST };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,       ops_norm_mul,               {},     false, ggml_metal_fusion_check_norm },
@@ -913,6 +971,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_ADD,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mat_add },
     { GGML_METAL_FUSION_NORM_MUL_GATE,  ops_norm_mul_gate,          {},     true,  ggml_metal_fusion_check_norm_mul_gate },
     { GGML_METAL_FUSION_ADD_HC_POST,    ops_add_hc_post,            {},     true,  ggml_metal_fusion_check_add_hc_post },
+    { GGML_METAL_FUSION_MV_HC_POST,     ops_mv_hc_post,             {},     true,  ggml_metal_fusion_check_mv_hc_post },
 };
 
 // ---- alloc deps -----------------------------------------------------------

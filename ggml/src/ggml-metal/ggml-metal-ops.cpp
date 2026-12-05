@@ -2934,7 +2934,99 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// MV_HC_POST (Forge, 2026-12-05, the Qwen4 kernel campaign): a block's out-projection and the identity-comb HC combine as
+// one kernel — the plain Q8_0 mat-vec's args and grid, the combine's tensors and strides in a second argument buffer
+static int ggml_metal_op_mul_mat_hcpost(ggml_metal_op_t ctx, int idx, int n_fuse, const ggml_metal_fusion * fusion) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    ggml_tensor * mm   = ctx->node(idx);
+    ggml_tensor * post = ctx->node(idx + n_fuse - 1);
+    const ggml_tensor * residual = post->src[1];
+    const ggml_tensor * pw       = post->src[2];
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, mm->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, mm->src[0], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, mm->src[1], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, mm->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  mm,         ne);
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_hcpost(lib, mm);
+
+    const int nr0 = pipeline.nr0;
+    const int nr1 = pipeline.nr1;
+    const int nsg = pipeline.nsg;
+
+    const int16_t r2 = ne12/ne02;
+    const int16_t r3 = ne13/ne03;
+
+    ggml_metal_kargs_mul_mv args = {
+        /*.ne00 =*/ ne00,
+        /*.ne01 =*/ ne01,
+        /*.ne02 =*/ ne02,
+        /*.nb00 =*/ nb00,
+        /*.nb01 =*/ nb01,
+        /*.nb02 =*/ nb02,
+        /*.nb03 =*/ nb03,
+        /*.ne10 =*/ ne10,
+        /*.ne11 =*/ ne11,
+        /*.ne12 =*/ ne12,
+        /*.nb10 =*/ nb10,
+        /*.nb11 =*/ nb11,
+        /*.nb12 =*/ nb12,
+        /*.nb13 =*/ nb13,
+        /*.ne0  =*/ ne0,
+        /*.ne1  =*/ ne1,
+        /*.nr0  =*/ nr0,
+        /*.r2   =*/ r2,
+        /*.r3   =*/ r3,
+    };
+
+    ggml_metal_kargs_dsv4_hc_post hp = {
+        /*.n_embd   =*/ (int32_t) mm->ne[0],
+        /*.n_tokens =*/ (int32_t) mm->ne[1],
+        /*.nb_x0    =*/ 0,
+        /*.nb_x1    =*/ 0,
+        /*.nb_r0    =*/ residual->nb[0],
+        /*.nb_r1    =*/ residual->nb[1],
+        /*.nb_r2    =*/ residual->nb[2],
+        /*.nb_p0    =*/ pw->nb[0],
+        /*.nb_p1    =*/ pw->nb[1],
+        /*.nb_c0    =*/ 0,
+        /*.nb_c1    =*/ 0,
+        /*.nb_c2    =*/ 0,
+        /*.nb_d0    =*/ post->nb[0],
+        /*.nb_d1    =*/ post->nb[1],
+        /*.nb_d2    =*/ post->nb[2],
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_bytes   (enc, &hp,   sizeof(hp),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[0]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[1]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(residual),   4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pw),         5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(post),       6);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 - 1)/nr0, (ne11 + nr1 - 1)/nr1, ne12*ne13, 32, nsg, 1);
+
+    ctx->count_fusions(fusion);
+
+    return n_fuse;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+    if (ctx->use_fusion()) {
+        int n_fuse = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MV_HC_POST) {
+            return ggml_metal_op_mul_mat_hcpost(ctx, idx, n_fuse, fusion);
+        }
+    }
+
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
