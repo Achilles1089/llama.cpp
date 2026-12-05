@@ -337,6 +337,12 @@ void ggml_metal_device_rsets_rm (ggml_metal_device_t dev, ggml_metal_rset_t rset
 
 void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev);
 
+// keep the GPU active while graphs are computed (GGML_METAL_KEEP_WARM, off by default)
+void ggml_metal_device_keep_warm(ggml_metal_device_t dev);
+bool ggml_metal_device_keep_warm_active(ggml_metal_device_t dev);
+// the back-off guard: latch the warmer off for the rest of the process
+void ggml_metal_device_keep_warm_disable(ggml_metal_device_t dev, double wait_ms);
+
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev);
 void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev);
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev);

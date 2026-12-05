@@ -1574,6 +1574,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--metal-keep-warm"}, "US",
+        "Metal: keep the GPU busy between graphs with a tiny spin of ~US microseconds so its clock holds (0 = off, default)",
+        [](common_params &, int value) {
+            setenv("GGML_METAL_KEEP_WARM", std::to_string(value).c_str(), 1);
+        }
+    ));
+    add_opt(common_arg(
         {"--poll"}, "<0...100>",
         string_format("use polling level to wait for work (0 - no polling, default: %u)\n", (unsigned) params.cpuparams.poll),
         [](common_params & params, const std::string & value) {

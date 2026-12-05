@@ -82,6 +82,12 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // keep-warm back-off guard: the first command buffer of a graph committed onto an idle queue while the warmer runs,
+    // its host commit time, and how many such graphs in a row waited > 20 ms to start on the GPU
+    id<MTLCommandBuffer> guard_cb;
+    double               guard_t;
+    int                  guard_hits;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -241,6 +247,11 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     Block_release(ctx->encode_async);
 
+    if (ctx->guard_cb) {
+        [ctx->guard_cb release];
+        ctx->guard_cb = nil;
+    }
+
     //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
 
     dispatch_release(ctx->d_queue);
@@ -255,12 +266,30 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
     return ctx->name;
 }
 
+static void ggml_metal_guard_check(ggml_metal_t ctx) {
+    if (ctx->guard_cb == nil) {
+        return;
+    }
+    if ([ctx->guard_cb status] == MTLCommandBufferStatusCompleted) {
+        const double wait_ms = ([ctx->guard_cb GPUStartTime] - ctx->guard_t)*1e3;
+        ctx->guard_hits = wait_ms > 20.0 ? ctx->guard_hits + 1 : 0;
+        if (ctx->guard_hits >= 3) {
+            ggml_metal_device_keep_warm_disable(ctx->dev, wait_ms);
+            ctx->guard_hits = 0;
+        }
+    }
+    [ctx->guard_cb release];
+    ctx->guard_cb = nil;
+}
+
 void ggml_metal_synchronize(ggml_metal_t ctx) {
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
         [ctx->cmd_buf_last waitUntilCompleted];
         ctx->cmd_buf_last = nil;
     }
+
+    ggml_metal_guard_check(ctx);
 
     // check status of all command buffers
     {
@@ -638,6 +667,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     // keep the memory wired
     ggml_metal_device_rsets_keep_alive(ctx->dev);
 
+    // keep the GPU at its clock through the gaps between graphs
+    ggml_metal_device_keep_warm(ctx->dev);
+
     // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
     // the first n_nodes_0 are encoded and submitted for processing directly by the calling thread
     // while these nodes are processing, we start n_cb threads to enqueue the rest of the nodes
@@ -699,6 +731,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
+        // keep-warm back-off guard: arm only when nothing of ours is queued ahead, so a long wait can only be contention
+        const bool guard_arm = ggml_metal_device_keep_warm_active(ctx->dev) &&
+            (ctx->cmd_buf_last == nil || [ctx->cmd_buf_last status] == MTLCommandBufferStatusCompleted);
+        ggml_metal_guard_check(ctx);
+
         // the main thread commits the first few commands immediately
         // cmd_buf[n_cb]
         {
@@ -713,6 +750,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             [cmd_buf enqueue];
 
             ctx->encode_async(n_cb);
+
+            if (guard_arm) {
+                ctx->guard_cb = [cmd_buf retain];
+                ctx->guard_t  = (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9; // the timebase of GPUStartTime
+            }
         }
 
         // remember the command buffer for the next iteration

@@ -909,6 +909,10 @@ struct ggml_metal_device {
 
     ggml_metal_rsets_t rsets;
 
+    // GPU keep-warm (NULL unless GGML_METAL_KEEP_WARM > 0), created at the first graph_compute
+    struct ggml_metal_warm * warm;
+    dispatch_once_t          warm_once;
+
     ggml_metal_library_t library;
 
     struct ggml_metal_device_props props;
@@ -1050,6 +1054,222 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
     [rsets->lock release];
 
     free(rsets);
+}
+
+//
+// GPU keep-warm (Forge, 2026-12-05)
+//
+// A decode leaves the GPU idle ~2.6 ms per token in two gaps (the CPU reads the logits, samples, prepares and encodes
+// the next graph). The GPU governor answers by running the GPU at its Medium performance state for most of a decode
+// (Metal System Trace on an M1 Ultra, Qwen4-35B-A3B Q8: Medium 67-82% of the decode, the same command buffer 24%
+// longer than at Maximum; oMLX, whose gaps are tiny, held Maximum 98%), and every restart from idle costs ~0.33 ms
+// before the GPU starts. The drop needs both: idle gaps AND busy CPU cores (llama's spinning threadpool) - a synthetic
+// decode (tools/gapsim) with 15 spinning CPU threads and 0.6 + 1.5 ms gaps ran its GPU at half clock, the same with no
+// gaps held full clock. A tiny spin kernel (1 threadgroup x 32 threads) in back-to-back command buffers on a queue of
+// its own keeps the GPU active through the gaps: in the synthetic, 61.2 -> 69.0 tok/s, clock back to full, and an
+// in-process warmer did not starve the work queue at 100-500 us command buffers (a warmer in ANOTHER process at 200 us
+// did starve llama ~1000x - the GPU time-slices between processes). It never touches the model's buffers or queue:
+// the results stay bit-identical. It runs only while graphs are computed: every graph_compute refreshes a deadline
+// (GGML_METAL_KEEP_WARM_HOLD_MS, default 100) and the warmer goes quiet when it passes.
+// GGML_METAL_KEEP_WARM = the command buffer length in us at full clock (default 0 = OFF: a warmer in ANOTHER process is the
+// starvation case, so only the process that asks for it warms - llama-server --metal-keep-warm US sets it). It starts at
+// the first graph_compute (calibration: ~40 back-to-back buffers ramp the clock, the median of the last 16 sets the count)
+// and latches OFF for good if the context sees its own graphs wait > 20 ms to start, 3 graphs running
+// (ggml_metal_device_keep_warm_disable - review 12-05: a back-off guard before it serves).
+//
+struct ggml_metal_warm {
+    id<MTLCommandQueue>         queue;
+    id<MTLComputePipelineState> pso;
+    id<MTLBuffer>               buf;
+
+    int     target_us;
+    int     n_inflight;
+    int64_t hold_ns;
+
+    _Atomic(int64_t)  deadline_ns;
+    uint32_t          iters;    // fixed after the calibration in init
+    atomic_bool       stop;
+    atomic_bool       disabled; // latched by the back-off guard
+
+    dispatch_semaphore_t inflight;
+    dispatch_semaphore_t wake;
+    dispatch_group_t     group;
+};
+
+static int64_t ggml_metal_warm_now_ns(void) {
+    return (int64_t) clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static struct ggml_metal_warm * ggml_metal_warm_init(id<MTLDevice> device) {
+    const char * e = getenv("GGML_METAL_KEEP_WARM");
+    const int target_us = e ? atoi(e) : 0;
+    if (target_us <= 0) {
+        if (e) {
+            GGML_LOG_INFO("%s: GPU keep-warm off\n", __func__);
+        }
+        return NULL;
+    }
+    const char * h = getenv("GGML_METAL_KEEP_WARM_HOLD_MS");
+    const int hold_ms = h ? MAX(1, atoi(h)) : 100;
+
+    static const char * src =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "kernel void ggml_keep_warm(device float * out [[buffer(0)]], constant uint & iters [[buffer(1)]],\n"
+        "                           uint tid [[thread_position_in_grid]]) {\n"
+        "    float a = float(tid) * 1e-3f + 1.0f;\n"
+        "    for (uint i = 0; i < iters; ++i) { a = fma(a, 0.9999f, 1e-7f); }\n"
+        "    out[tid] = a;\n"
+        "}\n";
+
+    struct ggml_metal_warm * w = NULL;
+    @autoreleasepool {
+        NSError * error = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&error];
+        if (!lib) {
+            GGML_LOG_WARN("%s: keep-warm kernel did not compile (%s) - off\n", __func__, [[error description] UTF8String]);
+            return NULL;
+        }
+        id<MTLFunction> fn = [lib newFunctionWithName:@"ggml_keep_warm"];
+        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&error];
+        [fn release];
+        [lib release];
+        if (!pso) {
+            GGML_LOG_WARN("%s: keep-warm pipeline failed (%s) - off\n", __func__, [[error description] UTF8String]);
+            return NULL;
+        }
+
+        w = calloc(1, sizeof(struct ggml_metal_warm));
+        w->queue      = [device newCommandQueue];
+        w->pso        = pso;
+        w->buf        = [device newBufferWithLength:32*sizeof(float) options:MTLResourceStorageModeShared];
+        w->target_us  = target_us;
+        w->n_inflight = 3;
+        w->hold_ns    = (int64_t) hold_ms * 1000000;
+
+        // calibrate once: ~40 back-to-back buffers, 3 in flight, ramp the GPU to its clock (timing from idle gave ~half
+        // the length - review 12-05); the median GPU time of the last 16 sets the count. A fixed count, not steered at
+        // run time: under load the spin shares a core and stretches, which only keeps the GPU busy longer.
+        const uint32_t n0 = (uint32_t) MAX(64, target_us*30);
+        enum { N_CAL = 40, N_KEEP = 16 };
+        id<MTLCommandBuffer> cal[N_CAL];
+        for (int i = 0; i < N_CAL; ++i) {
+            id<MTLCommandBuffer> cb = [w->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:w->pso];
+            [enc setBuffer:w->buf offset:0 atIndex:0];
+            [enc setBytes:&n0 length:sizeof(n0) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            cal[i] = [cb retain];
+            if (i >= 3) {
+                [cal[i - 3] waitUntilCompleted];
+            }
+        }
+        double us[N_KEEP];
+        int n_us = 0;
+        for (int i = 0; i < N_CAL; ++i) {
+            [cal[i] waitUntilCompleted];
+            const double t = ([cal[i] GPUEndTime] - [cal[i] GPUStartTime])*1e6;
+            if (i >= N_CAL - N_KEEP && t > 0.0) {
+                us[n_us++] = t;
+            }
+            [cal[i] release];
+        }
+        for (int i = 0; i < n_us; ++i) {
+            for (int j = i + 1; j < n_us; ++j) {
+                if (us[j] < us[i]) { const double t = us[i]; us[i] = us[j]; us[j] = t; }
+            }
+        }
+        const double med_us = n_us > 0 ? us[n_us/2] : 0.0;
+        double ni = med_us > 0.0 ? n0*(double) target_us/med_us : (double) n0;
+        // keep the pulse within ~0.6x..1.7x of the target at the measured ~0.029 us per iteration (M1 Ultra, full clock)
+        ni = ni < 20.0*target_us ? 20.0*target_us : (ni > 60.0*target_us ? 60.0*target_us : ni);
+        w->iters = (uint32_t) ni;
+        GGML_LOG_INFO("%s: GPU keep-warm calibration: %u iterations = %.1f us (median of %d) -> %u iterations per %d us pulse\n",
+                __func__, n0, med_us, n_us, w->iters, target_us);
+    }
+
+    atomic_store(&w->deadline_ns, 0);
+    atomic_store(&w->stop, false);
+    atomic_store(&w->disabled, false);
+
+    // libdispatch traps on releasing a semaphore below its initial value: start at 0 and raise it
+    w->inflight = dispatch_semaphore_create(0);
+    for (int i = 0; i < w->n_inflight; ++i) {
+        dispatch_semaphore_signal(w->inflight);
+    }
+    w->wake  = dispatch_semaphore_create(0);
+    w->group = dispatch_group_create();
+
+    GGML_LOG_INFO("%s: GPU keep-warm on: %d us command buffers, %d in flight, hold %d ms\n", __func__, target_us, w->n_inflight, hold_ms);
+
+    dispatch_group_async(w->group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        while (!atomic_load(&w->stop)) {
+            if (atomic_load(&w->disabled) || ggml_metal_warm_now_ns() >= atomic_load(&w->deadline_ns)) {
+                // cold: sleep until a graph computes (or 50 ms, to look at the stop flag)
+                dispatch_semaphore_wait(w->wake, dispatch_time(DISPATCH_TIME_NOW, 50*NSEC_PER_MSEC));
+                continue;
+            }
+            if (dispatch_semaphore_wait(w->inflight, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_MSEC)) != 0) {
+                continue;
+            }
+            @autoreleasepool {
+                const uint32_t it = w->iters;
+                id<MTLCommandBuffer> cb = [w->queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:w->pso];
+                [enc setBuffer:w->buf offset:0 atIndex:0];
+                [enc setBytes:&it length:sizeof(it) atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding];
+                dispatch_semaphore_t inflight = w->inflight;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                    (void) b;
+                    dispatch_semaphore_signal(inflight);
+                }];
+                [cb commit];
+            }
+        }
+    });
+
+    return w;
+}
+
+static void ggml_metal_warm_touch(struct ggml_metal_warm * w) {
+    if (w == NULL || atomic_load(&w->disabled)) {
+        return;
+    }
+    const int64_t now = ggml_metal_warm_now_ns();
+    const int64_t old = atomic_exchange(&w->deadline_ns, now + w->hold_ns);
+    if (old <= now) {
+        dispatch_semaphore_signal(w->wake);
+    }
+}
+
+static void ggml_metal_warm_free(struct ggml_metal_warm * w) {
+    if (w == NULL) {
+        return;
+    }
+    atomic_store(&w->stop, true);
+    dispatch_semaphore_signal(w->wake);
+    dispatch_group_wait(w->group, DISPATCH_TIME_FOREVER);
+    dispatch_release(w->group);
+    // let the command buffers in flight finish, then put the count back where it started
+    int got = 0;
+    for (int i = 0; i < w->n_inflight; ++i) {
+        got += dispatch_semaphore_wait(w->inflight, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0;
+    }
+    for (int i = 0; i < got; ++i) {
+        dispatch_semaphore_signal(w->inflight);
+    }
+    dispatch_release(w->inflight);
+    dispatch_release(w->wake);
+    [w->buf release];
+    [w->pso release];
+    [w->queue release];
+    free(w);
 }
 
 static const struct {
@@ -1320,6 +1540,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->rsets = nil;
                 }
 
+
                 // print MTL GPU family:
                 GGML_LOG_INFO("%s: GPU name:   %s (%s)\n", __func__, dev->props.name, dev->props.desc);
 
@@ -1378,6 +1599,9 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     @autoreleasepool {
         ggml_metal_fusion_info_free(dev->finfo);
 
+        ggml_metal_warm_free(dev->warm);
+        dev->warm = NULL;
+
         ggml_metal_rsets_free(dev->rsets);
 
         ggml_metal_library_free(dev->library);
@@ -1435,6 +1659,24 @@ void ggml_metal_device_rsets_rm(ggml_metal_device_t dev, ggml_metal_rset_t rset)
     [dev->rsets->data removeObject:rset];
 
     [dev->rsets->lock unlock];
+}
+
+void ggml_metal_device_keep_warm(ggml_metal_device_t dev) {
+    // lazy: the env is read at the first graph, after the program's own flags (llama-server --metal-keep-warm) are set
+    dispatch_once(&dev->warm_once, ^{
+        dev->warm = ggml_metal_warm_init(dev->mtl_device);
+    });
+    ggml_metal_warm_touch(dev->warm);
+}
+
+bool ggml_metal_device_keep_warm_active(ggml_metal_device_t dev) {
+    return dev->warm != NULL && !atomic_load(&dev->warm->disabled);
+}
+
+void ggml_metal_device_keep_warm_disable(ggml_metal_device_t dev, double wait_ms) {
+    if (dev->warm != NULL && !atomic_exchange(&dev->warm->disabled, true)) {
+        GGML_LOG_WARN("%s: GPU keep-warm OFF for the rest of this process: graphs waited %.1f ms to start, 3 in a row\n", __func__, wait_ms);
+    }
 }
 
 void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
