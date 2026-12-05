@@ -2694,6 +2694,17 @@ extern "C" {
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask);
 
+    // the lightning indexer reading its keys IN PLACE (Forge, 2026-12-04): key i is row ids[i] of k ([D, 1, n_rows, ns];
+    // e.g. the pooled keys inside the indexer cache) — no gathered copy. ids: I32 [n_keys]; mask [n_keys, n_tokens, 1, ns'].
+    // → [n_keys, n_tokens, 1, ns], the same scores ggml_lightning_indexer gives on ggml_get_rows(k, ids).
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_ids(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

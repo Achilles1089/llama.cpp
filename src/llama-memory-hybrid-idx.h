@@ -137,6 +137,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // the pooled keys of every cell as [n_embd, 1, n_cells] rows, in place (ggml_lightning_indexer_ids reads them)
+        ggml_tensor * pooled_rows() const;
 
     private:
         friend class llama_memory_hybrid_idx_context;

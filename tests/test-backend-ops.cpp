@@ -9275,6 +9275,67 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_LIGHTNING_INDEXER reading its keys IN PLACE (Forge, 2026-12-04, ggml_lightning_indexer_ids): Qwen4's shape —
+// the pooled half of a [raw | pooled] indexer-cache row, read through a view, keys picked by row ids (repeats allowed)
+struct test_lightning_indexer_ids : public test_case {
+    const int64_t hsk;
+    const int64_t nh;
+    const int64_t n_rows;
+    const int64_t n_keys;
+    const int64_t nb;
+    const ggml_type type_K;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LIGHTNING_INDEXER_IDS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(hsk, nh, n_rows, n_keys, nb, type_K);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_lightning_indexer_ids(int64_t hsk = 128, int64_t nh = 4, int64_t n_rows = 1024, int64_t n_keys = 256, int64_t nb = 1,
+                               ggml_type type_K = GGML_TYPE_Q8_0)
+        : hsk(hsk), nh(nh), n_rows(n_rows), n_keys(n_keys), nb(nb), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 2*hsk, n_rows);   // [raw | pooled] per row
+        ggml_set_name(cache, "cache");
+        ggml_tensor * k = ggml_view_3d(ctx, cache, hsk, 1, n_rows, cache->nb[1], cache->nb[1], ggml_row_size(type_K, hsk));
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_keys);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, 1);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_keys, nb, 1, 1);
+        ggml_set_name(m, "m");
+        ggml_tensor * out = ggml_lightning_indexer_ids(ctx, q, k, ids, w, m);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "ids") == 0) {
+                std::vector<int32_t> d(n_keys);
+                for (int64_t i = 0; i < n_keys; ++i) {
+                    d[i] = (i % 7 == 6) ? (int32_t) (rand() % n_rows) : (int32_t) ((i*4 + 3) % n_rows);   // pool rep rows + strays
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -10085,6 +10146,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 4096, 4, 128, 3, 6, {3, 1, 2}));   // 2 streams × 3 tokens
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F32, 2048, 4, 256, 2, 16, {1, 1, 16})); // the swarm: 16 streams
     test_cases.emplace_back(new test_qsa_sel_mask(GGML_TYPE_F16, 1024, 4, 64, 3, 8, {2, 2, 2}));
+    // the lightning indexer reading in place: Qwen4's decode (4 heads, 1 token) at 8k/32k pools, a batch, f16 rows
+    test_cases.emplace_back(new test_lightning_indexer_ids(128, 4, 8192,  2048, 1, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_lightning_indexer_ids(128, 4, 32768, 8192, 1, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_lightning_indexer_ids(128, 4, 4096,  1000, 7, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_lightning_indexer_ids(128, 4, 4096,  1024, 1, GGML_TYPE_F16));
     // the cell list: the mask cases again, then the real decode shape (2051 cells of 33k), streams, a short context
     test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F16, 1024, 4, 64, 3, 1));
     test_cases.emplace_back(new test_qsa_sel_idx(GGML_TYPE_F32, 1024, 4, 64, 3, 1));

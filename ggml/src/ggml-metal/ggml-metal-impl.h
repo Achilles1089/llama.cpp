@@ -1294,6 +1294,8 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    int32_t  has_ids;   // key i = row ids[i] of k (ggml_lightning_indexer_ids, Forge 2026-12-04)
+    int32_t  pad0;
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {
