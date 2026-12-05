@@ -170,6 +170,13 @@ kernel void kernel_rms_norm_fuse_impl(
         if (F == 3) {
             y[i00] = (x[i00]*scale)*f0[i00] + f1[i00];
         }
+        if (F == 4) {
+            // NORM_MUL_GATE (Forge, 2026-12-05): the GDN output norm of Qwen4 — rms_norm * weight, times sigmoid(gate),
+            // the sigmoid written exactly as kernel_unary's OP_UNARY_NUM_SIGMOID, the product as kernel_bin's MUL
+            const T a = (x[i00]*scale)*f0[i00];
+            const T g = (1 / (1 + exp(-f1[i00])));
+            y[i00] = a*g;
+        }
     }
 }
 
@@ -182,6 +189,8 @@ template [[host_name("kernel_rms_norm_mul_add_f32")]] kernel kernel_rms_norm_fus
 template [[host_name("kernel_rms_norm_f32_4")]]         kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 1>;
 template [[host_name("kernel_rms_norm_mul_f32_4")]]     kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 2>;
 template [[host_name("kernel_rms_norm_mul_add_f32_4")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 3>;
+template [[host_name("kernel_rms_norm_mul_gate_f32")]]    kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float, 4>;
+template [[host_name("kernel_rms_norm_mul_gate_f32_4")]]  kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 4>;
 
 template <typename T0, typename T>
 kernel void kernel_l2_norm_impl(

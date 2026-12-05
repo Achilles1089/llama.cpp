@@ -5088,6 +5088,28 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
             }
         }
 
+        // NORM_MUL_GATE (Forge, 2026-12-05): rms_norm * w * sigmoid(gate) — f0 = w, f1 = the gate (sigmoid in the kernel)
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_MUL_GATE) {
+            n_fuse = n;
+
+            ctx->count_fusions(fusion);
+
+            const ggml_tensor * w    = ctx->node(idx + 1)->src[1];
+            const ggml_tensor * gate = ctx->node(idx + 2)->src[0];
+
+            bid_fuse[0] = ggml_metal_get_buffer_id(w);
+            bid_fuse[1] = ggml_metal_get_buffer_id(gate);
+
+            args.nef1[1] = w->ne[1];    args.nef2[1] = w->ne[2];    args.nef3[1] = w->ne[3];
+            args.nbf1[1] = w->nb[1];    args.nbf2[1] = w->nb[2];    args.nbf3[1] = w->nb[3];
+            args.nef1[2] = gate->ne[1]; args.nef2[2] = gate->ne[2]; args.nef3[2] = gate->ne[3];
+            args.nbf1[2] = gate->nb[1]; args.nbf2[2] = gate->nb[2]; args.nbf3[2] = gate->nb[3];
+
+            if (debug_fusion > 1) {
+                GGML_LOG_DEBUG("%s: fuse: %s + MUL + SIGMOID + MUL\n", __func__, ggml_op_name(op->op));
+            }
+        }
+
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_SCALE) {
             n_fuse = n;
             fused_norm_scale = true;

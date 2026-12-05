@@ -157,6 +157,74 @@ static bool ggml_metal_fusion_check_norm(
     return true;
 }
 
+// NORM_MUL_GATE (Forge, 2026-12-05): rms_norm(x) * w * sigmoid(g) — Qwen4's GDN output norm (build_norm_gated): the
+// sigmoid of the independent gate tensor is computed in the norm kernel, so the final MUL is not a serial step of its own.
+// GGML_METAL_NORM_GATE=0 turns it off.
+static bool ggml_metal_fusion_check_norm_mul_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * e = getenv("GGML_METAL_NORM_GATE");
+        enabled = (e == nullptr || atoi(e) != 0) ? 1 : 0;
+    }
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * norm = nodes[0];
+    const ggml_tensor * mul  = nodes[1];
+    const ggml_tensor * sig  = nodes[2];
+    const ggml_tensor * out  = nodes[3];
+
+    if (norm->op != GGML_OP_RMS_NORM || norm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (mul->op != GGML_OP_MUL || mul->src[0] != norm || mul->type != GGML_TYPE_F32 ||
+        mul->src[1]->ne[0] != norm->ne[0] || !ggml_is_contiguous_rows(mul->src[1]) || mul->src[1]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * gate = sig->src[0];
+    if (gate->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate, norm) || !ggml_are_same_shape(sig, norm) ||
+        !ggml_is_contiguous_rows(gate)) {
+        return false;
+    }
+    if (out->op != GGML_OP_MUL || out->type != GGML_TYPE_F32 || !ggml_are_same_shape(out, norm) ||
+        !((out->src[0] == mul && out->src[1] == sig) || (out->src[0] == sig && out->src[1] == mul))) {
+        return false;
+    }
+    // the kernel reads the gate as float4 rows when the row is a multiple of 4
+    if (norm->ne[0] % 4 == 0 && (gate->nb[1] % 16 != 0 || gate->nb[2] % 16 != 0 || gate->nb[3] % 16 != 0 || gate->view_offs % 16 != 0)) {
+        return false;
+    }
+
+    const int raw_idxs[4] = { node_idxs[idx], node_idxs[idx + 1], node_idxs[idx + 2], node_idxs[idx + 3] };
+    const ggml_op ops[4]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    const int outputs[1]  = { raw_idxs[3] };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 4, ops, outputs, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    if (!gate->data || !out->data || (norm->ne[0] % 4 == 0 && ((uintptr_t) gate->data) % 16 != 0)) {
+        return false;
+    }
+
+    return !ggml_metal_fusion_overlap(out, gate) || out->data == gate->data;
+}
+
 // SSM_CONV + UNARY (silu)
 static bool ggml_metal_fusion_check_ssm_conv_silu(
         const ggml_metal_fusion       * fusion,
@@ -757,6 +825,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
+static const std::vector<ggml_op> ops_norm_mul_gate = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,       ops_norm_mul,               {},     false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD,   ops_norm_mul_add,           {},     false, ggml_metal_fusion_check_norm },
@@ -785,6 +855,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE,     ops_moe_reduce_8,           {},     true,  ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_SSM_CONV_SILU,  ops_ssm_conv_silu,          {},     false, ggml_metal_fusion_check_ssm_conv_silu },
     { GGML_METAL_FUSION_MUL_MAT_ADD,    ops_mul_mat_add,            {},     false, ggml_metal_fusion_check_mul_mat_add },
+    { GGML_METAL_FUSION_NORM_MUL_GATE,  ops_norm_mul_gate,          {},     true,  ggml_metal_fusion_check_norm_mul_gate },
 };
 
 // ---- alloc deps -----------------------------------------------------------
