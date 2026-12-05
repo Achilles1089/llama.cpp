@@ -1203,7 +1203,8 @@ static struct ggml_metal_warm * ggml_metal_warm_init(id<MTLDevice> device) {
     w->wake  = dispatch_semaphore_create(0);
     w->group = dispatch_group_create();
 
-    GGML_LOG_INFO("%s: GPU keep-warm on: %d us command buffers, %d in flight, hold %d ms\n", __func__, target_us, w->n_inflight, hold_ms);
+    // WARN, not INFO: llama-server shows only warnings from the libraries, and this mode must be visible in its log
+    GGML_LOG_WARN("%s: GPU keep-warm on: %d us command buffers (%u iterations), %d in flight, hold %d ms\n", __func__, target_us, w->iters, w->n_inflight, hold_ms);
 
     dispatch_group_async(w->group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         while (!atomic_load(&w->stop)) {

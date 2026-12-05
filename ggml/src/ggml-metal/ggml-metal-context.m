@@ -736,6 +736,73 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             (ctx->cmd_buf_last == nil || [ctx->cmd_buf_last status] == MTLCommandBufferStatusCompleted);
         ggml_metal_guard_check(ctx);
 
+        // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
+        // is encoded, so the GPU runs a chunk while the next one is encoded; the path below lets the GPU wait while the
+        // last 90% of the nodes are encoded. The abort callback and the capture keep the path below.
+        // (upstream 52f6e0247, #32947 - ported 2026-12-05 by Forge: the Studio trace showed ~3.6 ms of GPU idle a token.)
+        // GGML_METAL_CHUNK_NODES=N sets the FIRST chunk, 0 = the old two-buffer path (the default: fixed 256-node chunks
+        // lost on the Ultra, 12-05 00:0x, without keep-warm); GGML_METAL_CHUNK_GROW=g makes each next chunk g times the
+        // last (a small first chunk starts the GPU at once, bigger ones stay ahead of the encoder in ~3 buffers).
+        static int   n_nodes_chunk = -1;
+        static float chunk_grow    = 1.0f;
+        if (n_nodes_chunk < 0) {
+            const char * e = getenv("GGML_METAL_CHUNK_NODES");
+            n_nodes_chunk = e ? MAX(0, atoi(e)) : 0;
+            const char * g = getenv("GGML_METAL_CHUNK_GROW");
+            chunk_grow = g ? MAX(1.0f, (float) atof(g)) : 1.0f;
+            if (n_nodes_chunk > 0) {
+                GGML_LOG_WARN("%s: committing graphs in chunks: the first %d nodes, each next chunk x%.2f\n", __func__, n_nodes_chunk, (double) chunk_grow);
+            }
+        }
+
+        if (n_nodes_chunk > 0 && n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+            float n_cur = (float) n_nodes_chunk;
+            for (int i0 = 0; i0 < gf->n_nodes; ) {
+                // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+                int i1 = i0;
+                const int i_lim = (int) MIN((float) i0 + n_cur, (float) gf->n_nodes);
+                n_cur = MIN(n_cur*chunk_grow, 1e9f);
+                while (i1 < i_lim) {
+                    i1 += ggml_metal_fusion_max(gf, i1);
+                }
+                i1 = MIN(i1, gf->n_nodes);
+
+                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                [cmd_buf retain];
+                [cmd_buf enqueue];
+
+                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
+                        ctx->use_concurrency, false, ctx->debug_graph);
+
+                for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                    const int res = ggml_metal_op_encode(ctx_op, idx);
+                    if (res == 0) {
+                        break;
+                    }
+
+                    idx += res - 1;
+                }
+
+                ggml_metal_op_free(ctx_op);
+
+                [cmd_buf commit];
+
+                if (guard_arm && i0 == 0) {
+                    ctx->guard_cb = [cmd_buf retain];
+                    ctx->guard_t  = (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9;
+                }
+
+                // checked and released by ggml_metal_synchronize
+                [ctx->cmd_bufs_ext addObject:cmd_buf];
+
+                ctx->cmd_buf_last = cmd_buf;
+
+                i0 = i1;
+            }
+
+            return GGML_STATUS_SUCCESS;
+        }
+
         // the main thread commits the first few commands immediately
         // cmd_buf[n_cb]
         {
