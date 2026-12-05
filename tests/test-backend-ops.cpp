@@ -12347,6 +12347,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {524288, ns, 1, 1}));
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 524288, (int) ns + 1, (int) ns));
     }
+    // QWEN4_FA (bench only, 2026-12-04): Qwen4's attention — head dim 256, 2 KV heads x 8 query heads each, q8_0 K/V
+    // as cache views, masked — at decode (1), a short prompt step (13) and a swarm step (16), 256 .. 32k keys
+    for (int64_t kv : {256, 1024, 4096, 32768}) {
+        for (int64_t nb : {1, 13, 16}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
     // MMA_KINDS (bench only, 2026-12-04): the few-row MMA kernel kinds side by side at one shape — the BLK types (q4_0,
     // q8_0), the specialized q5_K, and the GEN path (f16, q4_K, q6_K) — at 1 and 16 src1 rows
     for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
