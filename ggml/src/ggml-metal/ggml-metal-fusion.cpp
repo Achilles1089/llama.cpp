@@ -1385,12 +1385,12 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
 // matching pattern instead of chaining patterns back to back. A packed group is one unit for the reorder, so a chain
 // keeps every node that is not in it (e.g. the shared expert's mat-vecs) from running between its patterns; #29134
 // measured +7.6 to +9% tg on gemma-4 MoE with one pattern per pack. The encoders still fuse each pattern (they match
-// the same table at each node), and the chunked commit still ends a chunk at the end of a pattern. Unset or != 0 =
-// chaining, as before. Read once.
+// the same table at each node), and the chunked commit still ends a chunk at the end of a pattern. Unset or any
+// value other than "0" = chaining, as before. Read once. (Measured 12-05 22:1x on the lead: no-chain −4% → stays on.)
 int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
     static const bool chain = [] {
         const char * e = getenv("GGML_METAL_FUSION_CHAIN");
-        return !(e && atoi(e) == 0);
+        return !(e && strcmp(e, "0") == 0);   // only an explicit 0 turns chaining off (review 12-05)
     }();
 
     // a view node cannot start a pattern - pack it alone
