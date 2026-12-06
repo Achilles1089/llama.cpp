@@ -2301,8 +2301,13 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
 // GGML_OP_QWEN4_GDN_STEP (Forge, 2026-12-05, GDN_STEP_SPEC §4.7): one dispatch (K1) or two (K2: R row blocks per head at
 // one sequence, then kernel_rms_norm_mul_gate_f32_4 in place on o). Fused with the trailing state CPY
 // (GGML_METAL_FUSION_QWEN4_GDN_STEP_CACHE), the kernel writes the new state rows straight into the cache.
-//   GGML_METAL_GDN_STEP_SPLIT1=1|2|4  R at one sequence (1 = K1, the default until gdnbench decides; always 1 at > 1)
-//   GGML_METAL_GDN_STEP_NSG=8|16|32   simdgroups per threadgroup (default: the largest the pipeline takes)
+//   GGML_METAL_GDN_STEP_SPLIT1=1|2|4  R at one sequence (1 = K1, 2|4 = K2; default 4; always 1 at > 1 sequence)
+//   GGML_METAL_GDN_STEP_NSG=8|16|32   simdgroups per threadgroup (default: the largest that leaves the pipeline headroom)
+// The defaults are gdnbench's (tools/gdnbench.cpp, 12-05, M1 Ultra, 30 chained layers through sched, the lead's live
+// keep-warm 500 + chunks 200x4): at S=1 K2 R=4 runs a layer ~4.5-5 us faster than K1 at NSG 8 (step-view vs chain-view
+// -27.6/-29.6 us a layer, K1 NSG 8 -22.9/-25.4), the R=2/R=4 and NSG 8/16 variants of K2 within ~1 us of each other.
+// K1 at NSG 16 (512 threads = its pipeline's th_max: one threadgroup takes a core's whole register file, so it waits for an
+// EMPTY core) lost ~+410 us a layer beside the keep-warm spin (another queue's threadgroup on every core it lands on).
 int ggml_metal_op_qwen4_gdn_step(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2389,8 +2394,8 @@ int ggml_metal_op_qwen4_gdn_step(ggml_metal_op_t ctx, int idx) {
 
     static const int split1 = [] {
         const char * e = getenv("GGML_METAL_GDN_STEP_SPLIT1");
-        const int v = e ? atoi(e) : 1;
-        return (v == 2 || v == 4) ? v : 1;
+        const int v = e ? atoi(e) : 4;
+        return (v == 1 || v == 2 || v == 4) ? v : 4;
     }();
     static const int nsg_env = [] {
         const char * e = getenv("GGML_METAL_GDN_STEP_NSG");
@@ -2416,8 +2421,10 @@ int ggml_metal_op_qwen4_gdn_step(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    // the auto choice (the largest NSG whose pipeline takes 32*NSG threads; NSG 32 does not on the M1 Ultra: th_max 640),
-    // remembered per encoding thread and library, so the candidates' lookups stay off the per-graph encode path
+    // the auto choice: the largest NSG whose pipeline takes MORE than 32*NSG threads, so a threadgroup never needs a core's
+    // whole register file (M1 Ultra th_max: K1 NSG 32/16/8 = 640/512/384 -> K1 runs NSG 8; K2 R=2 NSG 16 = 640, R=4 NSG 16
+    // = 832 -> NSG 16); only when no candidate leaves headroom, the largest that fits at all. Remembered per encoding
+    // thread and library, so the candidates' lookups stay off the per-graph encode path
     static thread_local ggml_metal_library_t memo_lib = nullptr;
     static thread_local int                  memo_nsg[5][2] = {};
     if (memo_lib != lib) {
@@ -2430,18 +2437,20 @@ int ggml_metal_op_qwen4_gdn_step(ggml_metal_op_t ctx, int idx) {
         pipeline = ggml_metal_library_get_pipeline_qwen4_gdn_step(lib, op, memo, r, dbg);
         nsg      = memo;
     }
-    for (int cand : { 32, 16, 8 }) {
-        if (nsg > 0) {
-            break;
-        }
-        if (!instantiated(cand, r)) {
-            continue;
-        }
-        auto p = ggml_metal_library_get_pipeline_qwen4_gdn_step(lib, op, cand, r, dbg);
-        if (ggml_metal_pipeline_max_theads_per_threadgroup(p) >= 32*cand) {
-            pipeline = p;
-            nsg      = cand;
-            memo     = cand;
+    for (int headroom = 1; headroom >= 0 && nsg == 0; --headroom) {
+        for (int cand : { 32, 16, 8 }) {
+            if (nsg > 0) {
+                break;
+            }
+            if (!instantiated(cand, r)) {
+                continue;
+            }
+            auto p = ggml_metal_library_get_pipeline_qwen4_gdn_step(lib, op, cand, r, dbg);
+            if (ggml_metal_pipeline_max_theads_per_threadgroup(p) >= 32*cand + headroom) {
+                pipeline = p;
+                nsg      = cand;
+                memo     = cand;
+            }
         }
     }
     GGML_ASSERT(nsg > 0 && "no QWEN4_GDN_STEP pipeline fits the device's threadgroup size");
