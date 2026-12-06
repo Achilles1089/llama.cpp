@@ -1380,7 +1380,19 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
 // could be fused, chaining patterns back-to-back. matching runs on the same filtered (view
 // transparent) node sequence that the compute phase uses, so the returned count is the raw index
 // span from idx to the last matched node (intermediate views are packed along).
+//
+// GGML_METAL_FUSION_CHAIN=0 (Forge, 2026-12-05; upstream issue #29134, closed without a fix): stop after the FIRST
+// matching pattern instead of chaining patterns back to back. A packed group is one unit for the reorder, so a chain
+// keeps every node that is not in it (e.g. the shared expert's mat-vecs) from running between its patterns; #29134
+// measured +7.6 to +9% tg on gemma-4 MoE with one pattern per pack. The encoders still fuse each pattern (they match
+// the same table at each node), and the chunked commit still ends a chunk at the end of a pattern. Unset or != 0 =
+// chaining, as before. Read once.
 int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+    static const bool chain = [] {
+        const char * e = getenv("GGML_METAL_FUSION_CHAIN");
+        return !(e && atoi(e) == 0);
+    }();
+
     // a view node cannot start a pattern - pack it alone
     if (ggml_op_is_empty(gf->nodes[idx]->op)) {
         return 1;
@@ -1418,6 +1430,10 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
 
         total += len;
         i_f += len;
+
+        if (!chain) {
+            break;
+        }
     }
 
     if (i_f == 0) {
