@@ -7567,6 +7567,35 @@ struct test_top_k_inf : public test_top_k {
     }
 };
 
+// top_k rows whose k-th key has more copies than the Metal radix select v2 can list (TOPK_CAP = 4096), so its selection
+// ends on the full row: every value repeats `rep` times and k cuts into the run of the threshold's copies (or ends with
+// it); with ties = true, err() compares the selected values and the determinism self-check compares the sets
+struct test_top_k_heavy_ties : public test_top_k {
+    const int rep;
+
+    test_top_k_heavy_ties(std::array<int64_t, 4> ne, int k, int rep)
+        : test_top_k(GGML_TYPE_F32, ne, k, true), rep(rep) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",rep=" + std::to_string(rep);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; i++) {
+                    data[i] = (float) (i / rep);
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
 // qwen4exp QSA indexer top-k fusion: expand per-block scores to cells, add the f16 mask, top-k.
 struct test_topk_qsa : public test_case {
     const int64_t n_blocks;
@@ -11955,6 +11984,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 8192,  2, 1, 1 }, 2051, true));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051, true));
+    // heavy ties: the threshold has 5000 copies (more than the Metal radix v2 list holds); k cuts into them or ends with them
+    test_cases.emplace_back(new test_top_k_heavy_ties({ 20000, 4, 1, 1 }, 7000,  5000));
+    test_cases.emplace_back(new test_top_k_heavy_ties({ 20000, 4, 1, 1 }, 10000, 5000));
+    test_cases.emplace_back(new test_top_k_heavy_ties({ 65536, 3, 1, 1 }, 512,   8192));
 
     // rows that CUDA processes in several chunks (bitonic, radix)
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
