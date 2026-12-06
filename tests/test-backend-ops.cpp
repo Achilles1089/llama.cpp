@@ -1194,6 +1194,59 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
     return std::regex_search(op_name.data(), op_name.data() + op_name.size(), re);
 }
 
+// the generic fusion debugging API (the ad-hoc proc-address mechanism, resolved as tests/test-fusion.cpp does): a
+// backend's per-pattern fusion counters, for tests that require a fusion to fire (test_case::expected_fusions).
+// The counters belong to the device: run such tests with one worker, or a concurrent test's fusions count too.
+struct fusion_counters {
+    typedef void * fusion_t;
+    typedef fusion_t (*get_t)       (ggml_backend_dev_t);
+    typedef void     (*stats_init_t)(fusion_t);
+    typedef int      (*stats_get_t) (fusion_t, const char **, uint64_t *, int);
+
+    fusion_t    finfo     = nullptr;
+    stats_get_t stats_get = nullptr;
+
+    explicit fusion_counters(ggml_backend_t backend) {
+        ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (!reg) {
+            return;
+        }
+        auto get  = (get_t)        ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_get");
+        auto init = (stats_init_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_init");
+        auto sget = (stats_get_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_get");
+        if (!get || !init || !sget) {
+            return;
+        }
+        finfo = get(dev);
+        if (!finfo) {
+            return;
+        }
+        init(finfo);   // counting on (idempotent)
+        stats_get = sget;
+    }
+
+    bool ok() const {
+        return finfo != nullptr && stats_get != nullptr;
+    }
+
+    // label -> count; table entries that print the same label are summed
+    std::unordered_map<std::string, uint64_t> counts() const {
+        std::unordered_map<std::string, uint64_t> res;
+        if (!ok()) {
+            return res;
+        }
+        const int n = stats_get(finfo, nullptr, nullptr, 0);
+        std::vector<const char *> labels(n);
+        std::vector<uint64_t>     cnt(n);
+        stats_get(finfo, labels.data(), cnt.data(), n);
+        for (int i = 0; i < n; ++i) {
+            res[labels[i]] += cnt[i];
+        }
+        return res;
+    }
+};
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1303,6 +1356,10 @@ struct test_case {
         return t1_data == t2_data;
     }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
+    // fusions the backend must report for one evaluation of the graph: {label as the backend's fusion stats print it,
+    // minimum count}. Checked in eval through the generic fusion stats API, where the backend exports it (Forge,
+    // 2026-12-05, GDN_STEP_SPEC §6.1 C)
+    virtual std::vector<std::pair<std::string, uint64_t>> expected_fusions() { return {}; }
     virtual bool use_weight_context() { return false; }
 
     ggml_cgraph * gf = nullptr;
@@ -1566,9 +1623,29 @@ struct test_case {
         if (fused_nodes_to_verify.size() == 0 && run_whole_graph()) {
             fused_nodes_to_verify.push_back(out);
         }
+
+        // the fusions this graph must show on backend1: the counters before the run
+        const auto fusions_expected = expected_fusions();
+        fusion_counters fcounters(fusions_expected.empty() ? nullptr : backend1);
+        const auto fusions_before = fcounters.counts();
+
         const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
                                                                run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                                fused_nodes_to_verify.size());
+
+        bool fusions_ok = true;
+        if (fcounters.ok()) {
+            auto fusions_after = fcounters.counts();
+            for (const auto & [label, n_min] : fusions_expected) {
+                const auto     it = fusions_before.find(label);
+                const uint64_t n  = fusions_after[label] - (it == fusions_before.end() ? 0 : it->second);
+                if (n < n_min) {
+                    printf("[%s] fusion %s fired %" PRIu64 " times, expected >= %" PRIu64 " ", current_op_name.c_str(),
+                           label.c_str(), n, n_min);
+                    fusions_ok = false;
+                }
+            }
+        }
 
         // compare backend1 with itself: a second copy of the graph must give the same bytes
         if (deterministic(backend1)) {
@@ -1589,8 +1666,8 @@ struct test_case {
         }
 
         // Create test result
-        bool        test_passed = ud.ok && cmp_ok;
-        std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : "test failed");
+        bool        test_passed = ud.ok && cmp_ok && fusions_ok;
+        std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : !fusions_ok ? "fusion missing" : "test failed");
         test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", supported, test_passed,
                            error_msg);
 
@@ -5495,6 +5572,227 @@ struct test_gated_delta_net_cache_fusion : public test_case {
             } else {
                 // cache_inplace too: in place, the cache rows are the input state
                 init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_QWEN4_GDN_STEP (Forge, 2026-12-05, GDN_STEP_SPEC §6.1 B–D): the Qwen4 gated-delta-net decode step against the
+// CPU reference (NMSE; the bit gate is tools/gdncheck, against today's Metal chain).
+//   B (variant 0): the op alone, its sources as the model hands them over: strided views of a merged qkv|z parent (z after
+//     the C conv channels) and of a merged beta|alpha parent (alpha after H_v); the conv and state rows views of cache
+//     tensors at kv_head. o, the conv tail and the state segment are compared each on its own (the scratch only in debug
+//     mode). Values: alpha + dt on both sides of softplus's 20, z in +-6, a = -exp(U(-1, 1)), |state| up to 10 with some
+//     all-zero state rows, conv sums of both signs.
+//   C (variant 1 view, 2 gather): + the state CPY into the cache rows [kv_head, kv_head + n_seqs) right after the step
+//     (GGML_METAL_FUSION_QWEN4_GDN_STEP_CACHE: the kernel writes the cache itself) and the conv-tail CPY. View mode reads
+//     the very rows it writes; gather mode reads GET_ROWS copies of other rows of the same caches (a permuted s_copy).
+//     Compared: both CPYs, o and both WHOLE caches afterwards; the fusion must fire once (the fusion stats API).
+//   D: shapes and types the Metal kernel does not take (S_v 64, nc 3, F16 conv_w, H_v % 4 != 0): not supported, no crash.
+struct test_qwen4_gdn_step : public test_case {
+    const int64_t   h_k;
+    const int64_t   h_v;
+    const int64_t   s_v;
+    const int64_t   nc;
+    const int64_t   n_seqs;
+    const int64_t   kv_head;
+    const int       variant;   // 0 = the op alone, 1 = + the state/conv CPYs in view mode, 2 = the same in gather mode
+    const ggml_type type_cw;
+    const bool      debug;
+
+    std::vector<ggml_tensor *> cmp; // the tensors compared
+
+    std::string vars() override {
+        return VARS_TO_STR9(h_k, h_v, s_v, nc, n_seqs, kv_head, variant, type_cw, debug);
+    }
+
+    test_qwen4_gdn_step(int64_t h_k = 16, int64_t h_v = 32, int64_t s_v = 128, int64_t nc = 4, int64_t n_seqs = 1,
+            int64_t kv_head = 0, int variant = 0, ggml_type type_cw = GGML_TYPE_F32, bool debug = false)
+        : h_k(h_k), h_v(h_v), s_v(s_v), nc(nc), n_seqs(n_seqs), kv_head(kv_head), variant(variant), type_cw(type_cw),
+          debug(debug) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t C       = 2*h_k*s_v + h_v*s_v;
+        const int64_t n_o     = h_v*s_v;
+        const int64_t n_tail  = (nc - 1)*C;
+        const int64_t n_state = s_v*s_v*h_v;
+        const int64_t n_scr   = 2*h_k*s_v + 2*h_v*s_v + 2*h_v;
+        const int64_t mem     = kv_head + n_seqs + 2;   // kv_head rows before the window and two after it
+        const size_t  f       = sizeof(float);
+
+        // the merged in-projections: qkv | z and beta | alpha, one row per sequence
+        ggml_tensor * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C + n_o, n_seqs);
+        ggml_set_name(qkvz, "qkvz");
+        ggml_tensor * qkv  = ggml_view_2d(ctx, qkvz, C,   n_seqs, qkvz->nb[1], 0);
+        ggml_tensor * z    = ggml_view_2d(ctx, qkvz, n_o, n_seqs, qkvz->nb[1], C*f);
+
+        ggml_tensor * ba    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*h_v, n_seqs);
+        ggml_set_name(ba, "ba");
+        ggml_tensor * beta  = ggml_view_2d(ctx, ba, h_v, n_seqs, ba->nb[1], 0);
+        ggml_tensor * alpha = ggml_view_2d(ctx, ba, h_v, n_seqs, ba->nb[1], h_v*f);
+
+        ggml_tensor * conv_w = ggml_new_tensor_2d(ctx, type_cw, nc, C);
+        ggml_tensor * dt     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_v);
+        ggml_tensor * a      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_v);
+        ggml_tensor * norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, s_v);
+        ggml_set_name(conv_w, "conv_w");
+        ggml_set_name(dt,     "dt");
+        ggml_set_name(a,      "a");
+        ggml_set_name(norm_w, "norm_w");
+
+        ggml_tensor * conv_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_tail,  mem);
+        ggml_tensor * ssm_cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_state, mem);
+        ggml_set_name(conv_cache, "conv_cache");
+        ggml_set_name(ssm_cache,  "ssm_cache");
+
+        ggml_tensor * crow;
+        ggml_tensor * srow;
+        if (variant == 2) {
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+            ggml_set_name(ids, "ids");
+            crow = ggml_get_rows(ctx, conv_cache, ids);
+            srow = ggml_get_rows(ctx, ssm_cache,  ids);
+        } else {
+            crow = ggml_view_2d(ctx, conv_cache, n_tail,  n_seqs, conv_cache->nb[1], kv_head*conv_cache->nb[1]);
+            srow = ggml_view_2d(ctx, ssm_cache,  n_state, n_seqs, ssm_cache->nb[1],  kv_head*ssm_cache->nb[1]);
+        }
+
+        const float eps = 1e-6f;
+        const float n   = (float) s_v;   // build_gdn_l2_norm's expressions
+        ggml_tensor * step = ggml_qwen4_gdn_step(ctx, qkv, z, beta, alpha, conv_w, dt, a, norm_w, crow, srow, (int) h_k,
+                                                 eps/n, 1.0f/sqrtf(n), eps);
+        ggml_set_name(step, "gdn_step");
+        if (debug) {
+            ggml_qwen4_gdn_step_set_debug(step, true);
+        }
+
+        cmp.clear();
+
+        if (variant == 0) {
+            ggml_tensor * o     = ggml_view_1d(ctx, step, n_o*n_seqs,     0);
+            ggml_tensor * tail  = ggml_view_1d(ctx, step, n_tail*n_seqs,  n_o*n_seqs*f);
+            ggml_tensor * state = ggml_view_1d(ctx, step, n_state*n_seqs, (n_o + n_tail)*n_seqs*f);
+            ggml_set_name(o,     "step_o");
+            ggml_set_name(tail,  "step_tail");
+            ggml_set_name(state, "step_state");
+            cmp = { o, tail, state };
+
+            ggml_tensor * out = ggml_concat(ctx, ggml_concat(ctx, o, tail, 0), state, 0);
+            if (debug) {
+                ggml_tensor * scr = ggml_view_1d(ctx, step, n_scr*n_seqs, (n_o + n_tail + n_state)*n_seqs*f);
+                ggml_set_name(scr, "step_scratch");
+                cmp.push_back(scr);
+                out = ggml_concat(ctx, out, scr, 0);
+            }
+            return out;
+        }
+
+        // the state CPY first, so [STEP, CPY] are adjacent (the fusion), then the conv tail (qwen4exp's order)
+        ggml_tensor * cpy_s = ggml_cpy(ctx,
+                ggml_view_2d(ctx, step, n_state, n_seqs, n_state*f, (n_o + n_tail)*n_seqs*f),
+                ggml_view_2d(ctx, ssm_cache, n_state, n_seqs, ssm_cache->nb[1], kv_head*ssm_cache->nb[1]));
+        ggml_set_name(cpy_s, "state_cpy");
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, cpy_s);
+        }
+        ggml_tensor * cpy_c = ggml_cpy(ctx,
+                ggml_view_2d(ctx, step, n_tail, n_seqs, n_tail*f, n_o*n_seqs*f),
+                ggml_view_2d(ctx, conv_cache, n_tail, n_seqs, conv_cache->nb[1], kv_head*conv_cache->nb[1]));
+        ggml_set_name(cpy_c, "conv_cpy");
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, cpy_c);
+        }
+
+        ggml_tensor * o = ggml_view_2d(ctx, step, n_o, n_seqs, n_o*f, 0);
+        ggml_set_name(o, "step_o");
+
+        // the whole caches after the step: a stray write outside the window shows up too
+        ggml_tensor * conv_after = ggml_cont(ctx, conv_cache);
+        ggml_tensor * ssm_after  = ggml_cont(ctx, ssm_cache);
+        ggml_set_name(conv_after, "conv_after");
+        ggml_set_name(ssm_after,  "ssm_after");
+
+        cmp = { cpy_s, cpy_c, o, conv_after, ssm_after };
+
+        ggml_tensor * out = ggml_add(ctx, ggml_sum(ctx, cpy_s), ggml_sum(ctx, cpy_c));
+        out = ggml_add(ctx, out, ggml_sum(ctx, o));
+        out = ggml_add(ctx, out, ggml_sum(ctx, conv_after));
+        out = ggml_add(ctx, out, ggml_sum(ctx, ssm_after));
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return variant == 0 ? "QWEN4_GDN_STEP" : "QWEN4_GDN_STEP_CACHE_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return cmp; }
+
+    std::vector<std::pair<std::string, uint64_t>> expected_fusions() override {
+        // the point of C; off with the fusions (GGML_METAL_FUSION_DISABLE) or with its own switch
+        const char * e = getenv("GGML_METAL_GDN_STEP_CACHE");
+        if (variant == 0 || getenv("GGML_METAL_FUSION_DISABLE") || (e && atoi(e) == 0)) {
+            return {};
+        }
+        return { { "QWEN4_GDN_STEP+CPY", 1 } };
+    }
+
+    // measured on the M1 Ultra (first run): o <= 1.1e-13, state <= 1.3e-14, scratch <= 3.6e-15, the whole caches <= 2.8e-15,
+    // the conv tail exact. 1e-9 keeps ~10^4 of headroom and still catches one wrong state float at 16 sequences (~1e-7)
+    double max_nmse_err() override {
+        return 1e-9;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::mt19937 gen(rd());
+
+        auto fill = [&](ggml_tensor * t, auto && value) {
+            std::vector<float> v(ggml_nelements(t));
+            for (int64_t i = 0; i < (int64_t) v.size(); ++i) {
+                v[i] = value(i);
+            }
+            ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(float));
+        };
+        auto U = [&](float lo, float hi) {
+            return std::uniform_real_distribution<float>(lo, hi)(gen);
+        };
+
+        const int64_t C = 2*h_k*s_v + h_v*s_v;
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            const std::string name = t->name;
+            if (name == "qkvz") {
+                // the conv inputs (sums of both signs), then z in +-6
+                fill(t, [&](int64_t i) { return i % t->ne[0] < C ? U(-2.0f, 2.0f) : U(-6.0f, 6.0f); });
+            } else if (name == "ba") {
+                // beta, then alpha: with dt in +-2, alpha + dt runs from -12 to 27, both sides of softplus's 20
+                fill(t, [&](int64_t i) { return i % t->ne[0] < h_v ? U(-4.0f, 4.0f) : U(-10.0f, 25.0f); });
+            } else if (name == "dt") {
+                fill(t, [&](int64_t) { return U(-2.0f, 2.0f); });
+            } else if (name == "a") {
+                fill(t, [&](int64_t) { return -expf(U(-1.0f, 1.0f)); });
+            } else if (name == "norm_w") {
+                fill(t, [&](int64_t) { return U(0.5f, 1.5f); });
+            } else if (name == "conv_cache") {
+                fill(t, [&](int64_t) { return U(-2.0f, 2.0f); });
+            } else if (name == "ssm_cache") {
+                // |state| up to 10, every 7th state row all zeros
+                fill(t, [&](int64_t i) { return (i / s_v) % 7 == 3 ? 0.0f : U(-10.0f, 10.0f); });
+            } else if (name == "ids") {
+                // a permuted s_copy: the window's sequences read other rows of the same caches, in reverse order
+                const int64_t mem = kv_head + n_seqs + 2;
+                std::vector<int32_t> ids(n_seqs);
+                for (int64_t i = 0; i < n_seqs; ++i) {
+                    ids[i] = (int32_t) ((kv_head + n_seqs + 1 - i) % mem);
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);   // conv_w (F32 or F16) and the op outputs
             }
         }
     }
@@ -12655,6 +12953,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32, 1, 3, 1, 1, 1));
+
+    // QWEN4_GDN_STEP (GDN_STEP_SPEC §6.1 B): Qwen4's decode shape (S_v 128, 16 k heads, 32 v heads, conv 4) at 1, 2, 3 and
+    // 16 sequences, the rows at kv_head 0 and 1, plus a small one (2 k heads, 4 v heads); debug mode compares the scratch
+    for (int64_t n_seqs : { 1, 2, 3, 16 }) {
+        for (int64_t kv_head : { 0, 1 }) {
+            test_cases.emplace_back(new test_qwen4_gdn_step(16, 32, 128, 4, n_seqs, kv_head, 0));
+        }
+    }
+    test_cases.emplace_back(new test_qwen4_gdn_step(2, 4, 128, 4, 1, 0, 0));
+    test_cases.emplace_back(new test_qwen4_gdn_step(2, 4, 128, 4, 3, 1, 0));
+    test_cases.emplace_back(new test_qwen4_gdn_step(16, 32, 128, 4, 1, 0, 0, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_qwen4_gdn_step(16, 32, 128, 4, 2, 1, 0, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_qwen4_gdn_step(2, 4, 128, 4, 3, 1, 0, GGML_TYPE_F32, true));
+
+    // QWEN4_GDN_STEP + the state CPY fusion (§6.1 C), view mode (1) and gather mode (2), with the conv-tail CPY
+    for (int variant : { 1, 2 }) {
+        for (int64_t n_seqs : { 1, 2, 16 }) {
+            for (int64_t kv_head : { 0, 1 }) {
+                test_cases.emplace_back(new test_qwen4_gdn_step(16, 32, 128, 4, n_seqs, kv_head, variant));
+            }
+        }
+        test_cases.emplace_back(new test_qwen4_gdn_step(2, 4, 128, 4, 3, 1, variant));
+    }
+
+    // QWEN4_GDN_STEP the Metal kernel does not take (§6.1 D): S_v 64, nc 3, an F16 conv weight, H_v % 4 != 0
+    test_cases.emplace_back(new test_qwen4_gdn_step(2, 4,  64, 4, 2, 0, 0));
+    test_cases.emplace_back(new test_qwen4_gdn_step(2, 4, 128, 3, 2, 0, 0));
+    test_cases.emplace_back(new test_qwen4_gdn_step(2, 4, 128, 4, 2, 0, 0, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_qwen4_gdn_step(1, 2, 128, 4, 2, 0, 0));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
