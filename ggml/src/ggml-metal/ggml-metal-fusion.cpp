@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -480,6 +481,83 @@ static bool ggml_metal_fusion_check_gdn_cache(
     if (mode == GGML_METAL_FUSION_FULL) {
         // the cache must be allocated so the kernel can write straight to its buffer
         if (dst->data == nullptr) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// QWEN4_GDN_STEP + CPY (Forge, 2026-12-05, GDN_STEP_SPEC §4.8): the trailing cpy moves the step's new state rows into
+// the recurrent cache, so the kernel writes them there itself and the cpy is elided — modelled on the GDN_CACHE check
+// above. The step's other segments (o, the conv tail) have other consumers, so the structural checks live here
+// (unsafe = true). In place (view mode) the state source IS the destination: each thread reads its state floats before
+// it writes the same addresses. GGML_METAL_GDN_STEP_CACHE=0: never fused (the cpy runs: correct, slower).
+static bool ggml_metal_fusion_check_qwen4_gdn_step_cache(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_METAL_GDN_STEP_CACHE");
+        return !(e && atoi(e) == 0);
+    }();
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * step = nodes[0];
+    const ggml_tensor * cpy  = nodes[1];
+
+    // the kernel skips the state segment, so the step must not be a graph output
+    if (step->type != GGML_TYPE_F32 || (step->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    if (cpy->op != GGML_OP_CPY || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    const int64_t SV     = step->src[7]->ne[0];
+    const int64_t H_v    = step->src[5]->ne[0];
+    const int64_t nc     = step->src[4]->ne[0];
+    const int64_t C      = step->src[4]->ne[1];
+    const int64_t n_seqs = step->src[0]->ne[1];
+    const int64_t D      = SV*SV*H_v;
+    const size_t  offs   = ggml_row_size(GGML_TYPE_F32, (H_v*SV + (nc - 1)*C)*n_seqs);
+
+    const ggml_tensor * src = cpy->src[0]; // the step's state segment
+    const ggml_tensor * dst = cpy->src[1]; // the cache rows
+
+    if (src->op != GGML_OP_VIEW || src->view_src != step || src->view_offs != offs || !ggml_is_contiguous(src)) {
+        return false;
+    }
+
+    const int64_t expected_ne[GGML_MAX_DIMS] = { D, n_seqs, 1, 1 };
+    if (dst->type != GGML_TYPE_F32 ||
+        !std::equal(expected_ne, expected_ne + GGML_MAX_DIMS, dst->ne) ||
+        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) ||
+        dst->nb[1] != ggml_row_size(GGML_TYPE_F32, D)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        // the cache must be allocated so the kernel can write straight to its buffer
+        if (dst->data == nullptr) {
+            return false;
+        }
+
+        // the state source is either the destination itself (in place: view mode) or disjoint from it (gather mode) —
+        // never a partial overlap, where one threadgroup's write could land on rows another one has yet to read
+        const ggml_tensor * ss = step->src[9];
+        if (dst->data != ss->data && ggml_metal_fusion_overlap(dst, ss)) {
             return false;
         }
     }
@@ -965,6 +1043,7 @@ static const std::vector<ggml_op> ops_norm_mul_gate = { GGML_OP_RMS_NORM, GGML_O
 static const std::vector<ggml_op> ops_add_hc_post   = { GGML_OP_ADD, GGML_OP_DSV4_HC_POST };
 static const std::vector<ggml_op> ops_mv_hc_post    = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_POST };
 static const std::vector<ggml_op> ops_mv_r_hc_post  = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_POST };
+static const std::vector<ggml_op> ops_qwen4_gdn_step_cache = { GGML_OP_QWEN4_GDN_STEP, GGML_OP_CPY };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,       ops_norm_mul,               {},     false, ggml_metal_fusion_check_norm },
@@ -998,6 +1077,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_ADD_HC_POST,    ops_add_hc_post,            {},     true,  ggml_metal_fusion_check_add_hc_post },
     { GGML_METAL_FUSION_MV_HC_POST,     ops_mv_hc_post,             {},     true,  ggml_metal_fusion_check_mv_hc_post },
     { GGML_METAL_FUSION_MV_HC_POST,     ops_mv_r_hc_post,           {},     true,  ggml_metal_fusion_check_mv_hc_post },
+    { GGML_METAL_FUSION_QWEN4_GDN_STEP_CACHE, ops_qwen4_gdn_step_cache, {}, true, ggml_metal_fusion_check_qwen4_gdn_step_cache },
 };
 
 // ---- alloc deps -----------------------------------------------------------

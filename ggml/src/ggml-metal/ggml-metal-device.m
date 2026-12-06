@@ -2122,6 +2122,41 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return true;
         case GGML_OP_GATED_DELTA_NET:
             return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
+        case GGML_OP_QWEN4_GDN_STEP:
+            {
+                // GDN_STEP_SPEC §4.4: F32 everywhere, Qwen4's head size and conv width, and 16-byte rows and view offsets
+                // wherever the kernel reads float4 (qkv, z, alpha, the conv and state rows; conv_w, dt, norm_w). H_v % 4:
+                // the g chain runs softplus on float4 groups of 4 heads, as the chain's _4 kernel does (and stays in bounds)
+                if (!has_simdgroup_reduction || op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float)) {
+                    return false;
+                }
+                for (int i = 0; i < 10; ++i) {
+                    if (op->src[i] == NULL || op->src[i]->type != GGML_TYPE_F32 || op->src[i]->nb[0] != sizeof(float)) {
+                        return false;
+                    }
+                }
+                const int64_t S_v = op->src[7]->ne[0];
+                const int64_t H_v = op->src[5]->ne[0];
+                const int64_t nc  = op->src[4]->ne[0];
+                const int64_t C   = op->src[4]->ne[1];
+                const int64_t H_k = ggml_get_op_params_i32(op, 0);
+                if (S_v != 128 || nc != 4 || H_k <= 0 || H_v % H_k != 0 || H_v % 4 != 0 || C != 2*H_k*128 + H_v*128) {
+                    return false;
+                }
+                const int rows4[5] = { 0, 1, 3, 8, 9 };
+                for (int i = 0; i < 5; ++i) {
+                    if (op->src[rows4[i]]->nb[1] % 16 != 0) {
+                        return false;
+                    }
+                }
+                const int offs4[8] = { 0, 1, 3, 4, 5, 7, 8, 9 };
+                for (int i = 0; i < 8; ++i) {
+                    if (op->src[offs4[i]]->view_offs % 16 != 0) {
+                        return false;
+                    }
+                }
+                return true;
+            }
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:

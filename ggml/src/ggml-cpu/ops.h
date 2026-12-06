@@ -112,6 +112,7 @@ void ggml_compute_forward_qsa_sel_mask(const struct ggml_compute_params * params
 void ggml_compute_forward_qsa_sel_idx(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_qwen4_hc_down(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_qwen4_hc_up_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_qwen4_gdn_step(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);

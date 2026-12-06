@@ -11733,6 +11733,172 @@ void ggml_compute_forward_qwen4_hc_up_pre(
     }
 }
 
+// THE QWEN4 GDN DECODE STEP (Forge, 2026-12-05, GDN_STEP_SPEC §4.3): the reference the Metal kernel is tested against.
+// f32 math in plain loop order, one task per (sequence, value head) — an NMSE reference, not a bit target (the Metal
+// step's bit target is today's Metal chain). Every task writes disjoint parts of dst: its o and state rows, the conv tail
+// of its v channels, and the q/k channels of its k head only when h < H_k (heads h and h + H_k share them).
+void ggml_compute_forward_qwen4_gdn_step(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * qkv    = dst->src[0];
+    const ggml_tensor * z      = dst->src[1];
+    const ggml_tensor * beta   = dst->src[2];
+    const ggml_tensor * alpha  = dst->src[3];
+    const ggml_tensor * conv_w = dst->src[4];
+    const ggml_tensor * dt     = dst->src[5];
+    const ggml_tensor * a      = dst->src[6];
+    const ggml_tensor * norm_w = dst->src[7];
+    const ggml_tensor * conv_s = dst->src[8];
+    const ggml_tensor * ssm_s  = dst->src[9];
+
+    const int64_t H_k      = ggml_get_op_params_i32(dst, 0);
+    const float   eps_l2   = ggml_get_op_params_f32(dst, 1);
+    const float   scale_l2 = ggml_get_op_params_f32(dst, 2);
+    const float   eps_norm = ggml_get_op_params_f32(dst, 3);
+    const bool    debug    = ggml_get_op_params_i32(dst, 4) != 0;
+
+    const int64_t S_v    = norm_w->ne[0];
+    const int64_t H_v    = dt->ne[0];
+    const int64_t nc     = conv_w->ne[0];
+    const int64_t C      = conv_w->ne[1];
+    const int64_t n_seqs = qkv->ne[1];
+
+    const int64_t n_o     = H_v*S_v;
+    const int64_t n_tail  = (nc - 1)*C;
+    const int64_t n_state = S_v*S_v*H_v;
+    const int64_t n_scr   = 2*H_k*S_v + 2*H_v*S_v + 2*H_v;
+
+    float * o_all     = (float *) dst->data;
+    float * tail_all  = o_all     + n_o*n_seqs;
+    float * state_all = tail_all  + n_tail*n_seqs;
+    float * scr_all   = state_all + n_state*n_seqs;
+
+    const float * dtp = (const float *) dt->data;
+    const float * ap  = (const float *) a->data;
+    const float * nwp = (const float *) norm_w->data;
+
+    const float scale = 1.0f/sqrtf((float) S_v);
+
+    std::vector<float> u(3*S_v), y(S_v), w(nc);
+
+    // row c of the conv weight as f32
+    auto conv_row = [&](int64_t c) {
+        const char * row = (const char *) conv_w->data + c*conv_w->nb[1];
+        for (int64_t t = 0; t < nc; ++t) {
+            w[t] = conv_w->type == GGML_TYPE_F32 ? ((const float *) row)[t] : GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) row)[t]);
+        }
+    };
+
+    for (int64_t ir = params->ith; ir < n_seqs*H_v; ir += params->nth) {
+        const int64_t s  = ir / H_v;
+        const int64_t h  = ir % H_v;
+        const int64_t kh = h % H_k;   // tiled head order, as GATED_DELTA_NET broadcasts q/k
+
+        const float * xs = (const float *) ((const char *) qkv->data    + s*qkv->nb[1]);
+        const float * cs = (const float *) ((const char *) conv_s->data + s*conv_s->nb[1]);
+        const float * zs = (const float *) ((const char *) z->data      + s*z->nb[1]) + h*S_v;
+        const float * ss = (const float *) ((const char *) ssm_s->data  + s*ssm_s->nb[1]) + h*S_v*S_v;
+
+        // 1. the conv + SiLU of the channels of q(kh), k(kh) and v(h); the history of channel c sits at c*(nc-1)
+        const int64_t base[3] = { kh*S_v, H_k*S_v + kh*S_v, 2*H_k*S_v + h*S_v };
+        for (int part = 0; part < 3; ++part) {
+            for (int64_t i = 0; i < S_v; ++i) {
+                const int64_t c = base[part] + i;
+                conv_row(c);
+                float acc = 0.0f;
+                for (int64_t t = 0; t < nc - 1; ++t) {
+                    acc += cs[c*(nc - 1) + t]*w[t];
+                }
+                acc += xs[c]*w[nc - 1];
+                u[part*S_v + i] = acc/(1.0f + expf(-acc));
+            }
+        }
+
+        float       * qh = u.data();
+        float       * kv = u.data() + S_v;
+        const float * vh = u.data() + 2*S_v;
+
+        // 2. the q and k L2 norms (rms_norm with eps/S_v, then the 1/sqrt(S_v) scale)
+        for (float * x : { qh, kv }) {
+            float sum = 0.0f;
+            for (int64_t i = 0; i < S_v; ++i) {
+                sum += x[i]*x[i];
+            }
+            const float rs = 1.0f/sqrtf(sum/S_v + eps_l2);
+            for (int64_t i = 0; i < S_v; ++i) {
+                x[i] = x[i]*rs*scale_l2;
+            }
+        }
+
+        // 3. beta and the gate
+        const float bv = 1.0f/(1.0f + expf(-((const float *) ((const char *) beta->data  + s*beta->nb[1]))[h]));
+        const float t  = ((const float *) ((const char *) alpha->data + s*alpha->nb[1]))[h] + dtp[h];
+        const float sp = t > 20.0f ? t : logf(1.0f + expf(t));
+        const float g  = sp*ap[h];
+        const float eg = expf(g);
+
+        // 4. the delta rule, row by row (row i of the head's [S_v][S_v] state is contiguous)
+        float * so = state_all + s*n_state + h*S_v*S_v;
+        for (int64_t i = 0; i < S_v; ++i) {
+            const float * sr = ss + i*S_v;
+            float       * dr = so + i*S_v;
+            float sk = 0.0f;
+            for (int64_t j = 0; j < S_v; ++j) {
+                dr[j] = sr[j]*eg;
+                sk   += dr[j]*kv[j];
+            }
+            const float d = (vh[i] - sk)*bv;
+            float yy = 0.0f;
+            for (int64_t j = 0; j < S_v; ++j) {
+                dr[j] += kv[j]*d;
+                yy    += dr[j]*qh[j];
+            }
+            y[i] = yy*scale;
+        }
+
+        // 5. the gated norm: rms_norm(y) * w * sigmoid(z)
+        {
+            float sum = 0.0f;
+            for (int64_t i = 0; i < S_v; ++i) {
+                sum += y[i]*y[i];
+            }
+            const float rs = 1.0f/sqrtf(sum/S_v + eps_norm);
+            float * o = o_all + s*n_o + h*S_v;
+            for (int64_t i = 0; i < S_v; ++i) {
+                o[i] = (y[i]*rs*nwp[i])*(1.0f/(1.0f + expf(-zs[i])));
+            }
+        }
+
+        // 6. the new conv history (the old one shifted by one, then this token): v(h) always, q/k(kh) once
+        float * tail = tail_all + s*n_tail;
+        auto write_tail = [&](int64_t c) {
+            for (int64_t t2 = 0; t2 < nc - 1; ++t2) {
+                tail[c*(nc - 1) + t2] = t2 < nc - 2 ? cs[c*(nc - 1) + t2 + 1] : xs[c];
+            }
+        };
+        for (int64_t i = 0; i < S_v; ++i) {
+            write_tail(2*H_k*S_v + h*S_v + i);
+            if (h < H_k) {
+                write_tail(h*S_v + i);
+                write_tail(H_k*S_v + h*S_v + i);
+            }
+        }
+
+        // debug: [q H_k*S_v | k H_k*S_v | v H_v*S_v | beta H_v | g H_v | y H_v*S_v]
+        if (debug) {
+            float * scr = scr_all + s*n_scr;
+            if (h < H_k) {
+                memcpy(scr + h*S_v,             qh, S_v*sizeof(float));
+                memcpy(scr + H_k*S_v + h*S_v,   kv, S_v*sizeof(float));
+            }
+            memcpy(scr + 2*H_k*S_v + h*S_v, vh, S_v*sizeof(float));
+            scr[2*H_k*S_v + H_v*S_v + h]       = bv;
+            scr[2*H_k*S_v + H_v*S_v + H_v + h] = g;
+            memcpy(scr + 2*H_k*S_v + H_v*S_v + 2*H_v + h*S_v, y.data(), S_v*sizeof(float));
+        }
+    }
+}
+
 void ggml_compute_forward_qsa_sel_mask(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

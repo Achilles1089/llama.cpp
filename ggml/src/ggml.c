@@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QWEN4_HC_DOWN",
     "QWEN4_HC_UP_PRE",
     "QSA_SEL_IDX",
+    "QWEN4_GDN_STEP",
 
     "UNARY",
 
@@ -1116,7 +1117,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1218,6 +1219,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qwen4_hc_down(x, w_norm, w)",
     "qwen4_hc_up_pre(xn, lo, w_up)",
     "qsa_sel_idx(kq_mask, score, top_k, pool_idxs, tail_idxs)",
+    "qwen4_gdn_step(qkv,z,b,a,...)",
 
     "unary(x)",
 
@@ -1235,7 +1237,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6699,6 +6701,89 @@ struct ggml_tensor * ggml_qwen4_hc_up_pre(
     result->src[2] = w_up;
 
     return result;
+}
+
+// ggml_qwen4_gdn_step (Forge, 2026-12-05, GDN_STEP_SPEC §4.2): the Qwen4 gated-delta-net decode step as one op
+
+struct ggml_tensor * ggml_qwen4_gdn_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * qkv,
+        struct ggml_tensor  * z,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * alpha,
+        struct ggml_tensor  * conv_w,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * norm_w,
+        struct ggml_tensor  * conv_s,
+        struct ggml_tensor  * ssm_s,
+        int                   n_k_heads,
+        float                 eps_l2,
+        float                 scale_l2,
+        float                 eps_norm) {
+    struct ggml_tensor * f32s[9] = { qkv, z, beta, alpha, dt, a, norm_w, conv_s, ssm_s };
+    for (int i = 0; i < 9; ++i) {
+        GGML_ASSERT(f32s[i]->type == GGML_TYPE_F32 && f32s[i]->nb[0] == sizeof(float));
+    }
+    // the conv weight may be F16 for the CPU reference (backends with a kernel check the type in supports_op)
+    GGML_ASSERT((conv_w->type == GGML_TYPE_F32 || conv_w->type == GGML_TYPE_F16) &&
+                conv_w->nb[0] == ggml_type_size(conv_w->type));
+
+    const int64_t S_v    = norm_w->ne[0];
+    const int64_t H_v    = dt->ne[0];
+    const int64_t H_k    = n_k_heads;
+    const int64_t nc     = conv_w->ne[0];
+    const int64_t C      = conv_w->ne[1];
+    const int64_t n_seqs = qkv->ne[1];
+
+    GGML_ASSERT(S_v > 0 && H_v > 0 && H_k > 0 && H_v % H_k == 0 && nc >= 2 && n_seqs > 0);
+    GGML_ASSERT(C == 2*H_k*S_v + H_v*S_v && qkv->ne[0] == C);
+
+    // the per-sequence sources: [ne0, n_seqs] (rows may be strided)
+    GGML_ASSERT(qkv->ne[2]    == 1 && qkv->ne[3]    == 1);
+    GGML_ASSERT(z->ne[0]      == H_v*S_v          && z->ne[1]      == n_seqs && z->ne[2]      == 1 && z->ne[3]      == 1);
+    GGML_ASSERT(beta->ne[0]   == H_v              && beta->ne[1]   == n_seqs && beta->ne[2]   == 1 && beta->ne[3]   == 1);
+    GGML_ASSERT(alpha->ne[0]  == H_v              && alpha->ne[1]  == n_seqs && alpha->ne[2]  == 1 && alpha->ne[3]  == 1);
+    GGML_ASSERT(conv_s->ne[0] == (nc - 1)*C       && conv_s->ne[1] == n_seqs && conv_s->ne[2] == 1 && conv_s->ne[3] == 1);
+    GGML_ASSERT(ssm_s->ne[0]  == S_v*S_v*H_v      && ssm_s->ne[1]  == n_seqs && ssm_s->ne[2]  == 1 && ssm_s->ne[3]  == 1);
+
+    // the per-layer weights: contiguous, of exactly the expected sizes
+    GGML_ASSERT(ggml_is_contiguous(conv_w) && conv_w->ne[2] == 1 && conv_w->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(dt)     && ggml_nelements(dt)     == H_v);
+    GGML_ASSERT(ggml_is_contiguous(a)      && ggml_nelements(a)      == H_v);
+    GGML_ASSERT(ggml_is_contiguous(norm_w) && ggml_nelements(norm_w) == S_v);
+
+    const int64_t n_o     = H_v*S_v;
+    const int64_t n_tail  = (nc - 1)*C;
+    const int64_t n_state = S_v*S_v*H_v;
+    const int64_t n_scr   = 2*H_k*S_v + 2*H_v*S_v + 2*H_v;
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (n_o + n_tail + n_state + n_scr)*n_seqs);
+
+    int32_t params[5] = { (int32_t) H_k, 0, 0, 0, 0 };
+    memcpy(&params[1], &eps_l2,   sizeof(float));
+    memcpy(&params[2], &scale_l2, sizeof(float));
+    memcpy(&params[3], &eps_norm, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_QWEN4_GDN_STEP;
+    result->src[0] = qkv;
+    result->src[1] = z;
+    result->src[2] = beta;
+    result->src[3] = alpha;
+    result->src[4] = conv_w;
+    result->src[5] = dt;
+    result->src[6] = a;
+    result->src[7] = norm_w;
+    result->src[8] = conv_s;
+    result->src[9] = ssm_s;
+
+    return result;
+}
+
+void ggml_qwen4_gdn_step_set_debug(struct ggml_tensor * step, bool on) {
+    GGML_ASSERT(step->op == GGML_OP_QWEN4_GDN_STEP);
+    ggml_set_op_params_i32(step, 4, on ? 1 : 0);
 }
 
 // ggml_qsa_sel_mask

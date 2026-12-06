@@ -391,6 +391,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_gated_delta_net(ctx, idx);
             } break;
+        case GGML_OP_QWEN4_GDN_STEP:
+            {
+                n_fuse = ggml_metal_op_qwen4_gdn_step(ctx, idx);
+            } break;
         case GGML_OP_SOLVE_TRI:
             {
                 n_fuse = ggml_metal_op_solve_tri(ctx, idx);
@@ -2290,6 +2294,204 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     const int nsg = pipeline.nsg;
 
     ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+
+    return n_fuse;
+}
+
+// GGML_OP_QWEN4_GDN_STEP (Forge, 2026-12-05, GDN_STEP_SPEC §4.7): one dispatch (K1) or two (K2: R row blocks per head at
+// one sequence, then kernel_rms_norm_mul_gate_f32_4 in place on o). Fused with the trailing state CPY
+// (GGML_METAL_FUSION_QWEN4_GDN_STEP_CACHE), the kernel writes the new state rows straight into the cache.
+//   GGML_METAL_GDN_STEP_SPLIT1=1|2|4  R at one sequence (1 = K1, the default until gdnbench decides; always 1 at > 1)
+//   GGML_METAL_GDN_STEP_NSG=8|16|32   simdgroups per threadgroup (default: the largest the pipeline takes)
+int ggml_metal_op_qwen4_gdn_step(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const int debug_fusion = ggml_metal_fusion_info_debug(ctx->finfo);
+
+    const ggml_tensor * qkv = op->src[0];
+    const ggml_tensor * z   = op->src[1];
+    const ggml_tensor * b   = op->src[2];
+    const ggml_tensor * al  = op->src[3];
+    const ggml_tensor * cw  = op->src[4];
+    const ggml_tensor * nw  = op->src[7];
+    const ggml_tensor * cs  = op->src[8];
+    const ggml_tensor * ss  = op->src[9];
+
+    const int32_t h_k      = ggml_get_op_params_i32(op, 0);
+    const float   eps_norm = ggml_get_op_params_f32(op, 3);
+    const bool    dbg      = ggml_get_op_params_i32(op, 4) != 0;
+
+    const int64_t SV     = nw->ne[0];   // 128 (supports_op)
+    const int64_t h_v    = op->src[5]->ne[0];
+    const int64_t nc     = cw->ne[0];
+    const int64_t C      = cw->ne[1];
+    const int64_t n_seqs = qkv->ne[1];
+
+    const int64_t n_o     = h_v*SV;
+    const int64_t n_tail  = (nc - 1)*C;
+    const int64_t n_state = SV*SV*h_v;
+    const int64_t n_scr   = 2*h_k*SV + 2*h_v*SV + 2*h_v;
+    const size_t  f       = sizeof(float);
+
+    ggml_metal_kargs_qwen4_gdn_step args = {
+        /*.n_seqs   =*/ (int32_t) n_seqs,
+        /*.h_k      =*/ h_k,
+        /*.h_v      =*/ (int32_t) h_v,
+        /*.c        =*/ (int32_t) C,
+        /*.ne00     =*/ (int32_t) SV,
+        /*.ne00_t   =*/ (int32_t) (SV/4),
+        /*.eps_l2   =*/ ggml_get_op_params_f32(op, 1),
+        /*.scale_l2 =*/ ggml_get_op_params_f32(op, 2),
+        /*.eps      =*/ eps_norm,
+        /*.pad0     =*/ 0,
+        /*.nb_qkv   =*/ qkv->nb[1],
+        /*.nb_z     =*/ z->nb[1],
+        /*.nb_b     =*/ b->nb[1],
+        /*.nb_a     =*/ al->nb[1],
+        /*.nb_cs    =*/ cs->nb[1],
+        /*.nb_ss    =*/ ss->nb[1],
+        /*.off_tail =*/ n_o*n_seqs*f,
+        /*.nb_tail  =*/ n_tail*f,
+        /*.off_scr  =*/ (n_o + n_tail + n_state)*n_seqs*f,
+        /*.nb_scr   =*/ n_scr*f,
+        /*.nb_so    =*/ n_state*f,
+    };
+
+    const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+
+    // the new state rows go to dst's state segment, or straight into the cache when the trailing CPY fuses
+    ggml_metal_buffer_id bid_so = bid_dst;
+    bid_so.offs += (n_o + n_tail)*n_seqs*f;
+
+    int n_fuse = 1;
+
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QWEN4_GDN_STEP_CACHE) {
+            const ggml_tensor * dst_cache = ctx->node(idx + 1)->src[1]; // the cache rows view
+
+            bid_so     = ggml_metal_get_buffer_id(dst_cache);
+            args.nb_so = dst_cache->nb[1];
+            n_fuse     = 2;
+
+            ctx->count_fusions(fusion);
+
+            if (debug_fusion > 1) {
+                GGML_LOG_DEBUG("%s: fuse: QWEN4_GDN_STEP + CPY\n", __func__);
+            }
+        }
+    }
+
+    static const int split1 = [] {
+        const char * e = getenv("GGML_METAL_GDN_STEP_SPLIT1");
+        const int v = e ? atoi(e) : 1;
+        return (v == 2 || v == 4) ? v : 1;
+    }();
+    static const int nsg_env = [] {
+        const char * e = getenv("GGML_METAL_GDN_STEP_NSG");
+        const int v = e ? atoi(e) : 0;
+        return (v == 8 || v == 16 || v == 32) ? v : 0;
+    }();
+
+    const int r = n_seqs == 1 ? split1 : 1;
+
+    // the <NSG, R> pairs gated_delta_net.metal instantiates
+    auto instantiated = [](int nsg, int r) {
+        return r == 1 ? (nsg == 8 || nsg == 16 || nsg == 32) : (nsg == 8 || nsg == 16);
+    };
+
+    ggml_metal_pipeline_with_params pipeline = {};
+    int nsg = 0;
+
+    if (nsg_env > 0 && instantiated(nsg_env, r)) {
+        auto p = ggml_metal_library_get_pipeline_qwen4_gdn_step(lib, op, nsg_env, r, dbg);
+        if (ggml_metal_pipeline_max_theads_per_threadgroup(p) >= 32*nsg_env) {
+            pipeline = p;
+            nsg      = nsg_env;
+        }
+    }
+
+    // the auto choice (the largest NSG whose pipeline takes 32*NSG threads; NSG 32 does not on the M1 Ultra: th_max 640),
+    // remembered per encoding thread and library, so the candidates' lookups stay off the per-graph encode path
+    static thread_local ggml_metal_library_t memo_lib = nullptr;
+    static thread_local int                  memo_nsg[5][2] = {};
+    if (memo_lib != lib) {
+        memo_lib = lib;
+        memset(memo_nsg, 0, sizeof(memo_nsg));
+    }
+    int & memo = memo_nsg[r][dbg ? 1 : 0];
+
+    if (nsg == 0 && memo > 0) {
+        pipeline = ggml_metal_library_get_pipeline_qwen4_gdn_step(lib, op, memo, r, dbg);
+        nsg      = memo;
+    }
+    for (int cand : { 32, 16, 8 }) {
+        if (nsg > 0) {
+            break;
+        }
+        if (!instantiated(cand, r)) {
+            continue;
+        }
+        auto p = ggml_metal_library_get_pipeline_qwen4_gdn_step(lib, op, cand, r, dbg);
+        if (ggml_metal_pipeline_max_theads_per_threadgroup(p) >= 32*cand) {
+            pipeline = p;
+            nsg      = cand;
+            memo     = cand;
+        }
+    }
+    GGML_ASSERT(nsg > 0 && "no QWEN4_GDN_STEP pipeline fits the device's threadgroup size");
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    for (int i = 0; i < 10; ++i) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[i]), 1 + i);
+    }
+    ggml_metal_encoder_set_buffer  (enc, bid_dst, 11);
+    ggml_metal_encoder_set_buffer  (enc, bid_so,  12);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) h_v, (int) n_seqs, r, 32, nsg, 1);
+
+    if (r > 1) {
+        // K2: the gated norm as today's NORM_MUL_GATE dispatch, in place on o (each lane reads its own 4 floats before it
+        // writes them) — the same pipeline, filled as ggml_metal_op_norm fills it, so the same bits
+        ggml_metal_op_concurrency_reset(ctx);   // o is complete (precedent: the FA pad pass)
+
+        auto pipeline_ng = ggml_metal_library_get_pipeline_norm_mul_gate_f32_4(lib);
+
+        ggml_metal_kargs_norm args_ng = {
+            /*.ne00   =*/ (int32_t) SV,
+            /*.ne00_t =*/ (int32_t) (SV/4),
+            /*.nb1    =*/ SV*f,
+            /*.nb2    =*/ n_o*f,
+            /*.nb3    =*/ n_o*f,
+            /*.eps    =*/ eps_norm,
+            /*.nef1   =*/ { (int32_t) h_v,    (int32_t) nw->ne[1], (int32_t) h_v    },
+            /*.nef2   =*/ { 1,                (int32_t) nw->ne[2], 1                },
+            /*.nef3   =*/ { (int32_t) n_seqs, (int32_t) nw->ne[3], (int32_t) n_seqs },
+            /*.nbf1   =*/ { SV*f,  nw->nb[1], SV*f     },
+            /*.nbf2   =*/ { n_o*f, nw->nb[2], z->nb[1] },
+            /*.nbf3   =*/ { n_o*f, nw->nb[3], z->nb[1] },
+            /*.scale  =*/ 1.0f,
+        };
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline_ng);
+        ggml_metal_encoder_set_bytes   (enc, &args_ng, sizeof(args_ng), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst,                      1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nw), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(z),  3);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst,                      4);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline_ng.smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) h_v, 1, (int) n_seqs, 32, 1, 1);
+    }
 
     return n_fuse;
 }

@@ -812,6 +812,60 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     return res;
 }
 
+// GGML_OP_QWEN4_GDN_STEP (Forge, 2026-12-05, GDN_STEP_SPEC §4.4): one kernel per (NSG simdgroups, R row blocks).
+// The function constants keep the types of the kernels the step replaces: S_v is a short as FC_gated_delta_net_ne20
+// (the recurrence's 1/sqrt(S_v) folds from it), nc an int as FC_ssm_conv_nc.
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4_gdn_step(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int r, bool dbg) {
+    GGML_ASSERT(op->op == GGML_OP_QWEN4_GDN_STEP);
+
+    char base[256];
+    char name[256];
+
+    const int sv = (int) op->src[7]->ne[0];
+    const int nc = (int) op->src[4]->ne[0];
+
+    snprintf(base, 256, "kernel_qwen4_gdn_step_f32_nsg%d_r%d", nsg, r);
+    snprintf(name, 256, "%s_sv=%d_nc=%d_dbg=%d", base, sv, nc, dbg ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) sv, FC_QWEN4_GDN_STEP + 0);
+        ggml_metal_cv_set_int32(cv, nc,           FC_QWEN4_GDN_STEP + 1);
+        ggml_metal_cv_set_bool (cv, dbg,          FC_QWEN4_GDN_STEP + 2);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nsg  = nsg;
+    res.smem = (4*128 + 12)*sizeof(float);   // q, k, v, y rows + beta, g + the two float4 fence slots of the g chain
+
+    return res;
+}
+
+// the NORM_MUL_GATE kernel as ggml_metal_library_get_pipeline_norm(lib, op, 4) builds it for a float4 row: the same
+// name, so the same pipeline-cache entry (the step's K2 variant runs it in place on o)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_mul_gate_f32_4(ggml_metal_library_t lib) {
+    const char * base = "kernel_rms_norm_mul_gate_f32_4";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool(cv, false, FC_NORM + 0);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, base, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];

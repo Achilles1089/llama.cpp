@@ -589,6 +589,7 @@ extern "C" {
         GGML_OP_QWEN4_HC_DOWN,
         GGML_OP_QWEN4_HC_UP_PRE,
         GGML_OP_QSA_SEL_IDX,
+        GGML_OP_QWEN4_GDN_STEP,
 
         GGML_OP_UNARY,
 
@@ -2796,6 +2797,34 @@ extern "C" {
             struct ggml_tensor  * w_up,
             int                   hc,
             float                 scale);
+
+    // THE QWEN4 GDN DECODE STEP (Forge, 2026-12-05, GDN_STEP_SPEC §4.2): one token per sequence: 4-tap conv + SiLU, q/k
+    // L2 norm, sigmoid(beta), softplus(alpha + dt) * a, the delta-rule recurrence (one state snapshot) and
+    // rms_norm(o) * w * sigmoid(z). The result is 1-D F32, per sequence row-major segments one after the other:
+    //   o       [H_v*S_v, n_seqs]                     at 0                                   the out-projection input
+    //   tail    [(nc-1)*C, n_seqs]                    at H_v*S_v*n_seqs                      the new conv rows
+    //   state   [S_v*S_v*H_v, n_seqs]                 at (H_v*S_v + (nc-1)*C)*n_seqs         the new state rows
+    //   scratch [2*H_k*S_v + 2*H_v*S_v + 2*H_v, n_seqs] after the state: q, k, v, beta, g, y (debug mode only)
+    // The state segment is not written when a backend fuses the trailing state copy into the cache (Metal).
+    GGML_API struct ggml_tensor * ggml_qwen4_gdn_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * qkv,      // F32 [C, n_seqs], C = 2*H_k*S_v + H_v*S_v; rows may be strided
+            struct ggml_tensor  * z,        // F32 [H_v*S_v, n_seqs]
+            struct ggml_tensor  * beta,     // F32 [H_v, n_seqs] (before the sigmoid)
+            struct ggml_tensor  * alpha,    // F32 [H_v, n_seqs] (before + dt)
+            struct ggml_tensor  * conv_w,   // F32 [nc, C] (F16 accepted for the CPU reference only)
+            struct ggml_tensor  * dt,       // F32 [H_v]
+            struct ggml_tensor  * a,        // F32 [H_v] (ssm_a as stored = -exp(A_log))
+            struct ggml_tensor  * norm_w,   // F32 [S_v]
+            struct ggml_tensor  * conv_s,   // F32 [(nc-1)*C, n_seqs], element (t, c) at c*(nc-1) + t
+            struct ggml_tensor  * ssm_s,    // F32 [S_v*S_v*H_v, n_seqs], [H_v][S_v rows][S_v cols]
+            int                   n_k_heads,
+            float                 eps_l2,   // f_norm_rms_eps / S_v, as build_gdn_l2_norm computes it
+            float                 scale_l2, // 1.0f / sqrtf((float) S_v), as build_gdn_l2_norm computes it
+            float                 eps_norm);// f_norm_rms_eps
+
+    // debug mode (tools only): the scratch segment is written too
+    GGML_API void ggml_qwen4_gdn_step_set_debug(struct ggml_tensor * step, bool on);
 
     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
             struct ggml_context * ctx,

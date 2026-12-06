@@ -125,6 +125,7 @@
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
 #define FC_FLASH_ATTN_EXT_GQA          2400
+#define FC_QWEN4_GDN_STEP              2500
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1405,6 +1406,19 @@ typedef struct {   // GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04)
     uint64_t nb_w1;
     uint64_t nb_d1;
 } ggml_metal_kargs_qwen4_hc_up_pre;
+
+typedef struct {   // GGML_OP_QWEN4_GDN_STEP (Forge, 2026-12-05, GDN_STEP_SPEC §4.4)
+    int32_t  n_seqs, h_k, h_v, c;        // c = conv channels (8192)
+    int32_t  ne00;                       // S_v (128): the norms' "sumf/args.ne00" runtime divisor
+    int32_t  ne00_t;                     // S_v/4 (32): the norm loops' runtime bound
+    float    eps_l2, scale_l2, eps;      // eps = eps_norm
+    int32_t  pad0;
+    uint64_t nb_qkv, nb_z, nb_b, nb_a;   // byte stride between sequences of src0..src3
+    uint64_t nb_cs, nb_ss;               // ... of src8, src9
+    uint64_t off_tail, nb_tail;          // tail segment offset and row stride (bytes)
+    uint64_t off_scr, nb_scr;            // scratch segment offset and row stride (bytes)
+    uint64_t nb_so;                      // row stride of the state output (cache row or dst state row)
+} ggml_metal_kargs_qwen4_gdn_step;
 
 typedef struct {
     int32_t  ne00;

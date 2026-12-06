@@ -2089,6 +2089,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_gated_delta_net(params, tensor);
             } break;
+        case GGML_OP_QWEN4_GDN_STEP:
+            {
+                ggml_compute_forward_qwen4_gdn_step(params, tensor);
+            } break;
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
@@ -2308,6 +2312,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_QSA_SEL_IDX:
         case GGML_OP_QWEN4_HC_DOWN:
         case GGML_OP_QWEN4_HC_UP_PRE:
+        case GGML_OP_QWEN4_GDN_STEP:
             {
                 n_tasks = n_threads;
             } break;
