@@ -165,6 +165,14 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// GDN_STEP_SPEC §4.9: qwen4exp's single-token delta-net layer as one op. Its CPU implementation is a reference, not a
+// bit-exact twin of the chain, so the probe also requires the Metal backend (resolve's metal_only)
+static const llm_fused_op_probe llm_fused_op_qwen4_gdn_step_probe = {
+    /*.op               =*/ LLM_FUSED_OP_QWEN4_GDN_STEP,
+    /*.name             =*/ "fused Qwen4 GDN step",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -319,6 +327,9 @@ llama_context::llama_context(
     cparams.fused_gdn_ar = true;
     cparams.fused_gdn_ch = true;
     cparams.auto_fgdn    = false;
+
+    cparams.fused_gdn_step = true;
+    cparams.auto_fgdn_step = true;
 
     cparams.fused_lid = true;
     cparams.auto_flid = false;
@@ -598,7 +609,9 @@ llama_context::~llama_context() {
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
     const char * func = __func__;
-    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
+    // metal_only: the op must also land on a Metal device. The device check alone cannot catch a CPU-only build (the
+    // CPU backend reports support for every op, so the op and its layer agree on the CPU device there)
+    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled, bool metal_only = false) {
         if (!enabled) {
             return;
         }
@@ -635,6 +648,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 device_mismatch = true;
                 break;
             }
+
+            if (metal_only && (device_fused == nullptr ||
+                    strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device_fused)), "MTL") != 0)) {
+                LLAMA_LOG_WARN("%s: layer %d: %s is assigned to device %s, it runs on Metal only\n",
+                        func, node.il, probe.name, device_fused ? ggml_backend_dev_name(device_fused) : "none");
+                device_mismatch = true;
+                break;
+            }
         }
 
         if (device_mismatch) {
@@ -656,6 +677,15 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_gdn_ar_probe, cparams.fused_gdn_ar);
         resolve(llm_fused_op_gdn_ch_probe, cparams.fused_gdn_ch);
         cparams.auto_fgdn = false;
+    }
+
+    if (cparams.auto_fgdn_step) {
+        // only qwen4exp builds the op: other models skip the probe graph
+        if (model.arch == LLM_ARCH_QWEN4EXP) {
+            LLAMA_LOG_INFO("%s: resolving fused Qwen4 GDN step support:\n", func);
+            resolve(llm_fused_op_qwen4_gdn_step_probe, cparams.fused_gdn_step, /*metal_only =*/ true);
+        }
+        cparams.auto_fgdn_step = false;
     }
 
     if (cparams.auto_flid) {

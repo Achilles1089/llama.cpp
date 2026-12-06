@@ -365,6 +365,29 @@ static bool qwen4_gdn_direct() {
     return v;
 }
 
+// THE GDN STEP switch (Forge, 2026-12-05, GDN_STEP_SPEC §4.9-§4.10): at one token per sequence (no rollback slots) the
+// delta-net layer between its in-projections and its out-projection is ONE op, GGML_OP_QWEN4_GDN_STEP — 3 dependent
+// levels instead of 7 — bit-identical to the chain (tools/gdncheck, test-backend-ops). It runs where the probe found it
+// on Metal (cparams.fused_gdn_step); QWEN4_GDN_STEP=0 = today's chain. Read once per process.
+static bool qwen4_gdn_step() {
+    static const bool v = [] {
+        const char * e = getenv("QWEN4_GDN_STEP");
+        return !(e && atoi(e) == 0);
+    }();
+    return v;
+}
+
+// QWEN4_GDN_OUT2D (Forge, 2026-12-04, the kernel campaign): the output projection takes ONE 2-D matrix of every token —
+// [d_inner, n_seq_tokens*n_seqs] — not a 3-D batch: as [d_inner, 1, n_seqs] a swarm step's 16 sequences ran 16 mat-vecs
+// that each read the whole weight (0.4 ms a layer on the M1 Max). Default ON; =0 = the 3-D batch. Read once per process.
+static bool qwen4_gdn_out_2d() {
+    static const bool v = [] {
+        const char * e = getenv("QWEN4_GDN_OUT2D");
+        return !(e && atoi(e) == 0);
+    }();
+    return v;
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
@@ -1295,6 +1318,80 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
 
+    // THE GDN STEP (GDN_STEP_SPEC §4.9): one token per sequence and no rollback slots — the conv + SiLU, the q/k L2 norms,
+    // sigmoid(beta), softplus(alpha + dt)*a, the delta rule and the gated norm as ONE op, bit-identical to the chain
+    // below (whose kernels' text it carries, every old kernel boundary a fence). Every type and shape the op needs is
+    // checked here; the backend's needs (Metal, simdgroup reductions, alignment) are the probe's (fused_gdn_step).
+    // Anything else takes the chain.
+    {
+        const auto & L = model.layers[il];
+
+        ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+        ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
+
+        const bool step_ok = n_seq_tokens == 1 && cparams.n_rs_seq == 0 &&
+            cparams.fused_gdn_ar && cparams.fused_gdn_ch && cparams.fused_gdn_step && qwen4_gdn_step() &&
+            head_k_dim == 128 && head_v_dim == 128 && L.ssm_conv1d->ne[0] == 4 && num_v_heads % num_k_heads == 0 &&
+            L.ssm_conv1d->type == GGML_TYPE_F32 && L.ssm_dt->type == GGML_TYPE_F32 &&
+            L.ssm_a->type == GGML_TYPE_F32 && L.ssm_norm->type == GGML_TYPE_F32 &&
+            conv_states_all->type == GGML_TYPE_F32 && ssm_states_all->type == GGML_TYPE_F32 &&
+            qkv_mixed->type == GGML_TYPE_F32 && z->type == GGML_TYPE_F32 &&
+            beta->type == GGML_TYPE_F32 && alpha->type == GGML_TYPE_F32 &&
+            beta->view_src  != nullptr && ggml_nrows(beta->view_src)  == n_seqs &&
+            alpha->view_src != nullptr && ggml_nrows(alpha->view_src) == n_seqs;
+
+        if (step_ok) {
+            const size_t   f       = sizeof(float);
+            const int64_t  nr      = hparams.n_embd_r();          // a conv row: (nc - 1)*C
+            const int64_t  ns      = hparams.n_embd_s();          // a state row: S_v*S_v*H_v
+            const int64_t  no      = num_v_heads*head_v_dim;      // o: H_v*S_v
+            const uint32_t kv_head = mctx_cur->get_head();
+
+            // [C, n_seqs] and [H_v, n_seqs] rows: views of the merged qkv|z and beta|alpha matmuls, or of the separate
+            // ones (beta and alpha are views/reshapes of the [*, n_tokens] matmul whose row i is sequence i at T = 1)
+            ggml_tensor * qkv2  = ggml_view_2d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seqs, qkv_mixed->nb[2], 0);
+            ggml_tensor * beta2 = ggml_view_2d(ctx0, beta->view_src,  num_v_heads, n_seqs, beta->view_src->nb[1],  beta->view_offs);
+            ggml_tensor * alph2 = ggml_view_2d(ctx0, alpha->view_src, num_v_heads, n_seqs, alpha->view_src->nb[1], alpha->view_offs);
+
+            // the rows: in place (THE DIRECT STATE ROWS) or gathered — the conv rows first, as build_conv_state_at
+            ggml_tensor * crow = conv_rows(inp, conv_states_all, nr, n_seqs, gdn_direct);
+            ggml_tensor * srow = gdn_direct
+                ? rows_direct(inp, ssm_states_all, ns, n_seqs)
+                : build_rs(inp, ssm_states_all, ns, n_seqs);
+
+            // build_gdn_l2_norm's exact floats (eps/n and 1/sqrtf(n), n = the head size) and build_norm's eps
+            const float eps = hparams.f_norm_rms_eps;
+            const float n   = (float) head_k_dim;
+
+            ggml_tensor * step = ggml_qwen4_gdn_step(ctx0, qkv2, z, beta2, alph2, L.ssm_conv1d, L.ssm_dt, L.ssm_a, L.ssm_norm,
+                    crow, srow, (int) num_k_heads, eps/n, 1.0f/sqrtf(n), eps);
+            cb(step, "gdn_step", il);
+            res->add_fused_node({LLM_FUSED_OP_QWEN4_GDN_STEP, step, il});
+
+            // (1) the new state FIRST, so [STEP, CPY] sit next to each other (the Metal backend then writes the state
+            //     rows from inside the step: GGML_METAL_FUSION_QWEN4_GDN_STEP_CACHE)
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                    ggml_view_2d(ctx0, step, ns, n_seqs, ns*f, (no + nr)*n_seqs*f),
+                    ggml_view_2d(ctx0, ssm_states_all, ns, n_seqs, ssm_states_all->nb[1], (size_t) kv_head*ssm_states_all->nb[1])));
+
+            // (2) the new conv rows (slot 0) before the out-projection exists: never inside MV_HC_POST's raw triple
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                    ggml_view_2d(ctx0, step, nr, n_seqs, nr*f, no*n_seqs*f),
+                    ggml_view_2d(ctx0, conv_states_all, nr, n_seqs, conv_states_all->nb[1], (size_t) kv_head*conv_states_all->nb[1])));
+
+            // (3) o -> the chain's out-projection, unchanged (QWEN4_GDN_OUT2D included)
+            ggml_tensor * final_output = qwen4_gdn_out_2d()
+                ? ggml_view_2d(ctx0, step, no, n_seqs, no*f, 0)
+                : ggml_view_3d(ctx0, step, no, n_seq_tokens, n_seqs, no*f, no*f, 0);
+            cb(final_output, "final_output", il);
+
+            cur = build_lora_mm(L.ssm_out, final_output, L.ssm_out_s);
+            cb(cur, "linear_attn_out", il);
+
+            return ggml_reshape_2d(ctx0, cur, n_embd, n_seq_tokens * n_seqs);
+        }
+    }
+
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
@@ -1385,11 +1482,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // gated normalization, as self.norm(core_attn_out, z) in the reference
     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
 
-    // QWEN4_GDN_OUT2D (Forge, 2026-12-04, the kernel campaign): the output projection takes ONE 2-D matrix of every
-    // token — [d_inner, n_seq_tokens*n_seqs] — not a 3-D batch: as [d_inner, 1, n_seqs] a swarm step's 16 sequences ran
-    // 16 mat-vecs that each read the whole weight (0.4 ms a layer on the M1 Max). Default ON; =0 = the 3-D batch.
-    static const bool gdn_out_2d = [] { const char * e = getenv("QWEN4_GDN_OUT2D"); return !(e && atoi(e) == 0); }();
-    ggml_tensor * final_output = gdn_out_2d
+    // QWEN4_GDN_OUT2D: one 2-D matrix of every token (default), =0 the 3-D batch (see qwen4_gdn_out_2d)
+    ggml_tensor * final_output = qwen4_gdn_out_2d()
         ? ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs)
         : ggml_reshape_3d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens, n_seqs);
     cb(final_output, "final_output", il);
@@ -1568,6 +1662,26 @@ ggml_tensor * llama_model_qwen4exp::graph::rows_direct(
     return ggml_view_2d(ctx0, cache, row, n_seqs, cache->nb[1], (size_t) head*cache->nb[1]);
 }
 
+// A conv history's rows [row_total, n_seqs]: in place (rows_direct, valid only while the ubatch's s_copy is the identity)
+// or the build_rs gather, built once per cache tensor (build_rs writes the cache in place: the zeroed cell, the extras).
+ggml_tensor * llama_model_qwen4exp::graph::conv_rows(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        conv_states_all,
+        int64_t              row_total,
+        int64_t              n_seqs,
+        bool                 direct) {
+    if (direct) {
+        GGML_ASSERT(cparams.n_rs_seq == 0);
+        return rows_direct(inp, conv_states_all, row_total, n_seqs);
+    }
+
+    auto it = rs_rows.find(conv_states_all);
+    if (it == rs_rows.end()) {
+        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+    }
+    return it->second;
+}
+
 // Read a conv history out of its own recurrent row and write the new tail back.
 // The shared build_conv_state cannot do this: qwen4exp has two such rows per layer.
 ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
@@ -1588,18 +1702,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     // the row is exactly this convolution's state, so the gather is reused as a whole
     GGML_ASSERT(state_cols * channels == row_total);
 
-    ggml_tensor * rows = nullptr;
-    if (direct) {
-        // the rows in place: the tail CPY below consumes the CONCAT, so it writes them only after the CONCAT read them
-        GGML_ASSERT(cparams.n_rs_seq == 0);
-        rows = rows_direct(inp, conv_states_all, row_total, n_seqs);
-    } else {
-        auto it = rs_rows.find(conv_states_all);
-        if (it == rs_rows.end()) {
-            it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
-        }
-        rows = it->second;
-    }
+    // direct: the rows in place — the tail CPY below consumes the CONCAT, so it writes them only after the CONCAT read them
+    ggml_tensor * rows = conv_rows(inp, conv_states_all, row_total, n_seqs, direct);
 
     ggml_tensor * state = ggml_reshape_3d(ctx0, rows, state_cols, channels, n_seqs);
     cb(state, "conv_state_at", il);

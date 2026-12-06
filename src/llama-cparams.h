@@ -48,6 +48,8 @@ struct llama_cparams {
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
     bool auto_fhc;
+    bool fused_gdn_step;     // Qwen4: the single-token gated-delta-net layer as one op (GGML_OP_QWEN4_GDN_STEP)
+    bool auto_fgdn_step;     // probe it once: kept only where every layer's step runs on Metal
     bool no_perf;
     bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;

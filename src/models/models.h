@@ -2651,6 +2651,15 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   row,
                         int64_t   n_seqs);
 
+        // a conv history's rows [row_total, n_seqs]: in place (direct, rows_direct) or the build_rs gather, which is
+        // built once per cache tensor (rs_rows)
+        ggml_tensor * conv_rows(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * conv_states_all,
+                        int64_t   row_total,
+                        int64_t   n_seqs,
+                           bool   direct);
+
         // one conv history per cache tensor: delta-net and PLE each have their own
         // direct: read the rows in place (rows_direct) instead of the build_rs gather
         ggml_tensor * build_conv_state_at(
