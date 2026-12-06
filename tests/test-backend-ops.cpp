@@ -5299,6 +5299,12 @@ struct test_gated_delta_net : public test_case {
 };
 
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
+//
+// in place (kv_head >= 0; GDN_STEP_SPEC §6.1 A): Qwen4's DIRECT STATE ROWS. The state is not a tensor of its own but the
+// cache rows [kv_head, kv_head + n_seqs), viewed as qwen4exp's rows_direct views them when build_rs's copy would be the
+// identity, and the cpy writes the new state back to the very same rows (one token, K = 1, as build_recurrent_attn
+// without rollback slots) — fused, the kernel reads and writes the same cache rows. Both the window and the whole
+// cache are compared afterwards, so a stray write outside the window shows up as well.
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
 
@@ -5306,20 +5312,92 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t head_size;
     const int64_t n_seq_tokens;
     const int64_t n_seqs;
-    const int64_t K; // snapshot slot count (>1)
+    const int64_t K;        // snapshot slot count (>1; 1 in place)
+    const int64_t kv_head;  // >= 0: in place, the first cache row of the window; -1: the state is its own tensor
+    const int64_t v_repeat; // H_v = head_count*v_repeat (in place only; Qwen4: 16 k heads, 32 v heads)
 
-    ggml_tensor * cpy_node = nullptr;
+    ggml_tensor * cpy_node    = nullptr;
+    ggml_tensor * cache_after = nullptr;
 
     std::string vars() override {
+        if (kv_head >= 0) {
+            return VARS_TO_STR8(type, head_count, head_size, n_seq_tokens, n_seqs, K, kv_head, v_repeat);
+        }
         return VARS_TO_STR6(type, head_count, head_size, n_seq_tokens, n_seqs, K);
     }
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            int64_t K = 2)
-        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), K(K) {}
+            int64_t K = 2, int64_t kv_head = -1, int64_t v_repeat = 1)
+        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), K(K),
+          kv_head(kv_head), v_repeat(v_repeat) {
+        GGML_ASSERT(kv_head < 0 || (n_seq_tokens == 1 && K == 1)); // the direct rows exist only for one-token steps
+        GGML_ASSERT(kv_head >= 0 || v_repeat == 1);
+    }
+
+    ggml_tensor * build_graph_inplace(ggml_context * ctx) {
+        const int64_t S_v = head_size;
+        const int64_t H_k = head_count;
+        const int64_t H_v = head_count * v_repeat;
+        const int64_t D   = S_v * S_v * H_v;
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, S_v, H_k, 1, n_seqs);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, S_v, H_k, 1, n_seqs);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type, S_v, H_v, 1, n_seqs);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_tensor * g    = ggml_new_tensor_4d(ctx, type, 1, H_v, 1, n_seqs);
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, type, 1, H_v, 1, n_seqs);
+        ggml_set_name(g,    "g");
+        ggml_set_name(beta, "beta");
+
+        // the recurrent cache [D, mem_size]: kv_head rows before the window and two after it
+        const int64_t mem_size = kv_head + n_seqs + 2;
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, mem_size);
+        ggml_set_name(cache, "cache_inplace");
+
+        // the state = the cache rows themselves (qwen4exp rows_direct + the reshape in build_layer_attn_linear)
+        ggml_tensor * rows  = ggml_view_2d(ctx, cache, D, n_seqs, cache->nb[1], kv_head * cache->nb[1]);
+        ggml_tensor * state = ggml_reshape_4d(ctx, rows, S_v, S_v, H_v, n_seqs);
+        ggml_set_name(state, "state_rows");
+
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, 1);
+        ggml_set_name(gdn_out, "gdn_out");
+
+        // the new state as build_delta_net_fused views it, copied back into the same rows (build_recurrent_attn)
+        ggml_tensor * new_state = ggml_view_4d(ctx, gdn_out,
+                S_v, S_v, H_v, n_seqs,
+                ggml_row_size(gdn_out->type, S_v),
+                ggml_row_size(gdn_out->type, S_v * S_v),
+                ggml_row_size(gdn_out->type, S_v * S_v * H_v),
+                ggml_row_size(gdn_out->type, S_v * H_v * n_seqs));
+        ggml_tensor * dst = ggml_view_2d(ctx, cache, D, n_seqs, cache->nb[1], kv_head * cache->nb[1]);
+
+        ggml_tensor * cpy = ggml_cpy(ctx, new_state, dst);
+        ggml_set_name(cpy, "gdn_cache_cpy");
+        cpy_node = cpy;
+
+        // the readback of the whole cache must follow the cpy: expand the cpy first (it also comes first in the
+        // depth-first order of the sum below; the Metal backend barriers the readback on the cache's memory range)
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, cpy);
+        }
+        cache_after = ggml_cont(ctx, cache);
+        ggml_set_name(cache_after, "cache_after");
+
+        // neither the gdn nor the cpy is the graph output
+        return ggml_add(ctx, ggml_sum(ctx, cpy), ggml_sum(ctx, cache_after));
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        if (kv_head >= 0) {
+            return build_graph_inplace(ctx);
+        }
+
         const int64_t S_v = head_size;
         const int64_t H_v = head_count;
         const int64_t H_k = head_count;
@@ -5385,12 +5463,17 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node }; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (kv_head >= 0) {
+            return { cpy_node, cache_after };
+        }
+        return { cpy_node };
+    }
 
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
         const uint64_t S_v = head_size;
-        const uint64_t H_v = head_count;
+        const uint64_t H_v = head_count * v_repeat;
         const uint64_t T   = n_seq_tokens;
         const uint64_t B   = n_seqs;
         return (4ull*S_v + 2ull*S_v*S_v) * H_v * T * B;
@@ -5400,7 +5483,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
             if (strcmp(t->name, "g") == 0) {
-                init_tensor_uniform(t, -20.0f, -1e-4f);
+                // in place, most heads keep a large part of the old state (exp(g) >= 0.13), so a wrong read of the cache
+                // rows cannot hide behind the decay
+                init_tensor_uniform(t, kv_head >= 0 ? -2.0f : -20.0f, -1e-4f);
             } else if (strcmp(t->name, "beta") == 0) {
                 init_tensor_uniform(t, 0.0f, 1.0f);
             } else if (strcmp(t->name, "v") == 0) {
@@ -5408,6 +5493,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
             } else if (strcmp(t->name, "cache") == 0) {
                 init_tensor_uniform(t, 0.0f, 0.0f);
             } else {
+                // cache_inplace too: in place, the cache rows are the input state
                 init_tensor_uniform(t);
             }
         }
@@ -12559,6 +12645,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 32,   4, 2, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1, 4));
+
+    // gdn + cache cpy fusion IN PLACE (GDN_STEP_SPEC §6.1 A, Qwen4's direct state rows): one token, the state read from
+    // and written back to the cache rows [kv_head, kv_head + n_seqs); Qwen4's decode shape (S_v 128, 16 k heads,
+    // 32 v heads) at 1, 2 and 16 sequences, plus a small one with as many v heads as k heads
+    for (int64_t n_seqs : { 1, 2, 16 }) {
+        for (int64_t kv_head : { 0, 3 }) {
+            test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128, 1, n_seqs, 1, kv_head, 2));
+        }
+    }
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32, 1, 3, 1, 1, 1));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
