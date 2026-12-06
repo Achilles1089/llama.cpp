@@ -395,6 +395,15 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
         for (uint32_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->s_copy(i);
         }
+
+        if (rs_mode == 1) {
+            // the graph reads the cache rows in place: any other copy would silently corrupt the states
+            // (the rs_mode term in can_reuse makes this unreachable)
+            const uint32_t head = mctx->get_head();
+            for (uint32_t i = 0; i < n_rs; ++i) {
+                GGML_ASSERT(data[i] == (int32_t) (head + i));
+            }
+        }
     }
 }
 
@@ -411,6 +420,12 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+
+    // a graph that reads the rows in place is valid only while s_copy stays the identity, and a gathering graph is
+    // rebuilt as soon as it becomes one (GDN_STEP_SPEC §3)
+    if (rs_mode >= 0) {
+        res &= (rs_mode == 1) == mctx->s_copy_is_identity(params.ubatch.n_seqs);
+    }
 
     return res;
 }
@@ -1170,6 +1185,16 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
         for (uint32_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
+
+        if (inp_rs->rs_mode == 1) {
+            // the graph reads the cache rows in place: any other copy would silently corrupt the states
+            // (the rs_mode term in can_reuse makes this unreachable). mctx, not inp_rs->mctx: a reuse re-points
+            // only the hybrid context
+            const uint32_t head = mctx->get_recr()->get_head();
+            for (uint32_t i = 0; i < n_rs; ++i) {
+                GGML_ASSERT(data[i] == (int32_t) (head + i));
+            }
+        }
     }
 }
 
@@ -1191,6 +1216,12 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+
+    // a graph that reads the rows in place is valid only while s_copy stays the identity, and a gathering graph is
+    // rebuilt as soon as it becomes one (GDN_STEP_SPEC §3; set only by qwen4exp, so no other hybrid model rebuilds)
+    if (inp_rs->rs_mode >= 0) {
+        res &= (inp_rs->rs_mode == 1) == mctx->get_recr()->s_copy_is_identity(params.ubatch.n_seqs);
+    }
 
     return res;
 }

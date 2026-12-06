@@ -294,6 +294,12 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+
+    // how the graph reads the recurrent rows of this ubatch (GDN_STEP_SPEC §3, set only by qwen4exp at T=1):
+    //   -1 = not tracked (every other graph), 0 = the graph gathers them (build_rs),
+    //    1 = the graph reads the cache rows [head, head + n_seqs) directly — valid only while s_copy is the identity,
+    //        so graph reuse re-checks it and set_input asserts it
+    int8_t rs_mode = -1;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {

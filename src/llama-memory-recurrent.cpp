@@ -1384,3 +1384,18 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
     }
     return (int32_t)(idx * mem->size) + src0;
 }
+
+bool llama_memory_recurrent_context::s_copy_is_identity(uint32_t n_seqs) const {
+    if (!mem || is_full || mem->n_rs_seq > 0 || mem->rs_z >= 0 || mem->n != n_seqs) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < mem->n; ++i) {
+        // src0 directly: s_copy() resets rs_idx when n_rs_seq > 0
+        if (mem->cells[mem->head + i].src0 != (int32_t) (mem->head + i)) {
+            return false;
+        }
+    }
+
+    return true;
+}

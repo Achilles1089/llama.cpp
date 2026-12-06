@@ -182,6 +182,11 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // true when the build_rs gather of this ubatch would copy row head+i to slot i for every i and nothing else:
+    // no zeroed cell, no extra rows, no rollback slots, not the full (reserve) context — then a graph may read the
+    // rows [head, head + n_seqs) of the cache in place (Qwen4's direct state rows, GDN_STEP_SPEC §3)
+    bool s_copy_is_identity(uint32_t n_seqs) const;
+
 private:
     const llama_memory_status status;
 

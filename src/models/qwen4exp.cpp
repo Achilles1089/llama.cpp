@@ -352,6 +352,19 @@ static bool qwen4_qsa_idx() {
     return v;
 }
 
+// THE DIRECT STATE ROWS switch (Forge, 2026-12-05, GDN_STEP_SPEC §3): when a single-token ubatch's build_rs copy is the
+// identity (every sequence keeps its own cell, nothing to zero, no extra rows), the delta-net layers read their conv
+// and state rows straight from the cache instead of gathering a copy first: the same floats, read before they are
+// written (the GDN kernel reads each thread's state first; the conv tail CPY consumes the CONCAT), and one 2 MiB +
+// 96 KiB copy less per layer and sequence. QWEN4_GDN_VIEW=0 = always gather (today's graph, byte for byte).
+static bool qwen4_gdn_direct() {
+    static const bool v = [] {
+        const char * e = getenv("QWEN4_GDN_VIEW");
+        return !(e && atoi(e) == 0);
+    }();
+    return v;
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
@@ -497,6 +510,19 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
     auto * inp = build_inp_mem_hybrid();
+
+    // THE DIRECT STATE ROWS (GDN_STEP_SPEC §3): decided once per graph; rs_mode tells graph reuse (and set_input's
+    // assert) which way this graph reads the recurrent rows
+    if (ubatch.n_seq_tokens == 1 && cparams.n_rs_seq == 0 && qwen4_gdn_direct()) {
+        auto * inp_rs = inp->get_recr();
+        gdn_direct      = inp_rs->mctx->s_copy_is_identity(ubatch.n_seqs);
+        inp_rs->rs_mode = gdn_direct ? 1 : 0;
+        if (gdn_direct) {
+            // set_input asserts s_copy is allocated: keep it in the graph even when no layer gathers (as graph_mtp
+            // does). Gather mode needs no expand (its gathers read s_copy), so its graph stays today's, leaf order too
+            ggml_build_forward_expand(gf, inp_rs->s_copy);
+        }
+    }
 
     // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
     // the indexer cache inside it is absent when the GGUF has no indexer tensors
@@ -1290,10 +1316,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
+    // gdn_direct: both rows straight from the cache (THE DIRECT STATE ROWS), else the build_rs gathers
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il);
+            conv_kernel_size - 1, conv_channels, il, gdn_direct);
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state = gdn_direct
+        ? rows_direct(inp, ssm_states_all, hparams.n_embd_s(), n_seqs)
+        : build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
@@ -1524,6 +1553,21 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
+// THE DIRECT STATE ROWS (GDN_STEP_SPEC §3): rows [head, head + n_seqs) of a recurrent cache tensor. Whole rows of a
+// cache whose rows are contiguous, so the view is contiguous: the reshapes after it and ggml_gated_delta_net's
+// ggml_is_contiguous(state) hold. Valid only while the ubatch's s_copy is the identity (graph::gdn_direct).
+ggml_tensor * llama_model_qwen4exp::graph::rows_direct(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        cache,
+        int64_t              row,
+        int64_t              n_seqs) {
+    GGML_ASSERT(cache->ne[0] == row);
+
+    const uint32_t head = inp->mctx->get_head();
+
+    return ggml_view_2d(ctx0, cache, row, n_seqs, cache->nb[1], (size_t) head*cache->nb[1]);
+}
+
 // Read a conv history out of its own recurrent row and write the new tail back.
 // The shared build_conv_state cannot do this: qwen4exp has two such rows per layer.
 ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
@@ -1532,7 +1576,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         ggml_tensor *        x,
         int64_t              state_cols,
         int64_t              channels,
-        int                  il) {
+        int                  il,
+        bool                 direct) {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();
@@ -1543,11 +1588,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     // the row is exactly this convolution's state, so the gather is reused as a whole
     GGML_ASSERT(state_cols * channels == row_total);
 
-    auto it = rs_rows.find(conv_states_all);
-    if (it == rs_rows.end()) {
-        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+    ggml_tensor * rows = nullptr;
+    if (direct) {
+        // the rows in place: the tail CPY below consumes the CONCAT, so it writes them only after the CONCAT read them
+        GGML_ASSERT(cparams.n_rs_seq == 0);
+        rows = rows_direct(inp, conv_states_all, row_total, n_seqs);
+    } else {
+        auto it = rs_rows.find(conv_states_all);
+        if (it == rs_rows.end()) {
+            it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+        }
+        rows = it->second;
     }
-    ggml_tensor * rows = it->second;
 
     ggml_tensor * state = ggml_reshape_3d(ctx0, rows, state_cols, channels, n_seqs);
     cb(state, "conv_state_at", il);
