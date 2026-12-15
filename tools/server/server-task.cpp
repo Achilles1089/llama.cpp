@@ -1732,6 +1732,9 @@ size_t server_prompt_cache::forget_key(const std::string & key) {
         if (it->prompt.key == key) {
             SRV_INF(" - prompt cache: the state of key %s (%d tokens, %.3f MiB) leaves RAM — forgotten\n",
                     key.c_str(), it->prompt.n_tokens(), it->size() / (1024.0 * 1024.0));
+            if (held == &*it) {
+                held = nullptr;   // [forge] a forgotten chat's hold goes with it: no dangling pointer (2026-12-15)
+            }
             it = states.erase(it);
             n++;
         } else {
@@ -1787,7 +1790,14 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // already here (two slots on one chat — the daemon never does it) keeps its place: this one is not saved.
     if (!prompt.key.empty()) {
         for (auto it = states.begin(); it != states.end();) {
-            if (it->prompt.key == prompt.key) {
+            if (it->prompt.key == prompt.key && &*it == held) {
+                // [forge] THE HELD ENTRY NEVER DANGLES (2026-12-15 01:22, live: SIGSEGV in held->size() below). The slot
+                // pick held this older state of the chat to LOAD it right after this save; erasing it freed the node
+                // `held` points at. It stays until that load takes it (load erases it), or the next pick lets it go.
+                SRV_INF(" - prompt cache: the older state of key %s (%d tokens) is held for the load that follows — kept\n",
+                        prompt.key.c_str(), it->prompt.n_tokens());
+                ++it;
+            } else if (it->prompt.key == prompt.key) {
                 if (it->prompt.t_proc > prompt.t_proc) {
                     SRV_INF(" - prompt cache: a newer state of key %s is already cached — this one is not saved\n", prompt.key.c_str());
                     set(ALLOC_CACHED);
@@ -1806,7 +1816,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     for (auto it = states.begin(); it != states.end();) {
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (len == (int) it->prompt.tokens.size()) {
+        if (len == (int) it->prompt.tokens.size() && &*it == held) {
+            ++it;   // [forge] the held entry is the load that follows this save: never erased under it (2026-12-15)
+        } else if (len == (int) it->prompt.tokens.size()) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
             it = states.erase(it);

@@ -193,6 +193,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    llama_build_and_test(test-prompt-cache-held.cpp)   # [forge] 2026-12-15: the held entry never dangles
+    target_include_directories(test-prompt-cache-held PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-prompt-cache-held PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp)
 
     if (NOT GGML_BACKEND_DL)
