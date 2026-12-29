@@ -173,11 +173,40 @@ static const llm_fused_op_probe llm_fused_op_qwen4_gdn_step_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
-static const llm_fused_op_probe llm_fused_op_qwen4_moe_step_probe = {
-    /*.op               =*/ LLM_FUSED_OP_QWEN4_MOE_STEP,
-    /*.name             =*/ "fused Qwen4 MoE step",
-    /*.n_tokens_per_seq =*/ 1,
-};
+// MOE_STEP_SPEC: the step's two ops only where every layer sits on a Metal device that has both kernels for that layer's
+// weights. Asked of the device directly, not with a probe graph: the step exists at one token in all, and a one-token
+// reserve graph does not fit a memory that is reserved full (one recurrent row per sequence).
+static bool qwen4_moe_step_supported(const llama_model & model) {
+    for (int il = 0; il < (int) model.hparams.n_layer(); ++il) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev == nullptr || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") != 0) {
+            return false;
+        }
+
+        const auto & L = model.layers[il];
+        if (!L.ffn_gate_exps || !L.ffn_up_exps || !L.ffn_down_exps || !L.ffn_down_shexp ||
+            L.ffn_gate_exps->type != L.ffn_up_exps->type || L.ffn_down_exps->type != L.ffn_down_shexp->type) {
+            return false;
+        }
+
+        ggml_init_params ip = { 16*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
+        ggml_context_ptr ctx { ggml_init(ip) };
+        const int64_t n_embd = L.ffn_gate_exps->ne[0], n_ff = L.ffn_gate_exps->ne[1], n_used = model.hparams.n_expert_used(il);
+
+        auto f32 = [&](int64_t a, int64_t b) { return ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, a, b); };
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_used, 1);
+        ggml_tensor * h   = ggml_qwen4_moe_gate_up(ctx.get(), L.ffn_gate_exps, L.ffn_up_exps, f32(n_embd, 1), ids);
+        ggml_tensor * out = ggml_qwen4_moe_down_hc(ctx.get(), L.ffn_down_exps, h, ids, f32(n_used, 1), L.ffn_down_shexp,
+                f32(n_ff, 1), f32(1, 1), f32(n_embd, model.hparams.dsv4_hc_mult), f32(model.hparams.dsv4_hc_mult, 1));
+
+        if (!ggml_backend_dev_supports_op(dev, h) || !ggml_backend_dev_supports_op(dev, out)) {
+            return false;
+        }
+    }
+
+    return true;
+}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -691,11 +720,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         if (model.arch == LLM_ARCH_QWEN4EXP) {
             LLAMA_LOG_INFO("%s: resolving fused Qwen4 GDN step support:\n", func);
             resolve(llm_fused_op_qwen4_gdn_step_probe, cparams.fused_gdn_step, /*metal_only =*/ true);
-            // the MoE step exists only in a one-token graph: probe it there, whatever the slot count
-            const uint32_t n_seqs_all = n_seqs;
-            n_seqs = 1;
-            resolve(llm_fused_op_qwen4_moe_step_probe, cparams.fused_moe_step, /*metal_only =*/ true);
-            n_seqs = n_seqs_all;
+            cparams.fused_moe_step = cparams.fused_moe_step && qwen4_moe_step_supported(model);
+            LLAMA_LOG_INFO("%s: fused Qwen4 MoE step %s\n", func, cparams.fused_moe_step ? "enabled" : "not supported, disabled");
         }
         cparams.auto_fgdn_step = false;
     }

@@ -53,7 +53,6 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_PRE,
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
-    LLM_FUSED_OP_QWEN4_MOE_STEP, // GGML_OP_QWEN4_MOE_STEP (qwen4exp, one token): Metal only
     LLM_FUSED_OP_QWEN4_GDN_STEP, // GGML_OP_QWEN4_GDN_STEP (qwen4exp, one token per sequence): Metal only
 };
 

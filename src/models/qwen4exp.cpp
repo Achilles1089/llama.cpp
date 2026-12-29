@@ -601,10 +601,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_moe_step(
     // levels 3 and 4
     ggml_tensor * h = ggml_qwen4_moe_gate_up(ctx0, L.ffn_gate_exps, L.ffn_up_exps, cur, ids);
     cb(h, "ffn_moe_gate_up_step", il);
-    res->add_fused_node({LLM_FUSED_OP_QWEN4_MOE_STEP, h, il});
 
     ggml_tensor * out = ggml_qwen4_moe_down_hc(ctx0, L.ffn_down_exps, h, ids, w, L.ffn_down_shexp, h_sh, sig, residual, inject);
-    res->add_fused_node({LLM_FUSED_OP_QWEN4_MOE_STEP, out, il});
     ggml_build_forward_expand(gf, out);
 
     return out;
