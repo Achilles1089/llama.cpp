@@ -602,6 +602,11 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::storage() const {
+    ggml_tensor * k = key_gate->view_src;
+    return ggml_view_2d(ctx, k, k->ne[0], k->ne[1]*k->ne[2], k->nb[1], 0);
+}
+
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::pooled_rows() const {
     return ggml_view_3d(ctx, pooled, pooled->ne[0], 1, pooled->ne[1], pooled->nb[1], pooled->nb[1], 0);
 }

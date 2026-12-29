@@ -2122,6 +2122,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return true;
         case GGML_OP_GATED_DELTA_NET:
             return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
+        case GGML_OP_QWEN4_POOL_STEP:
+            return has_simdgroup_reduction && op->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] == 128 &&
+                op->src[0]->nb[0] == 4 && op->src[4]->nb[0] == 4 && op->src[5]->nb[0] == 4 &&
+                ggml_get_op_params_i32(op, 1) <= 128 && ggml_get_op_params_i32(op, 2) == GGML_ROPE_TYPE_IMROPE &&
+                ggml_get_op_params_i32(op, 15) == 0;
         case GGML_OP_QWEN4_MOE_STEP:
             {
                 // exactly Qwen4's shapes: the kernels carry the reduction shape the mat-vecs they replace use there

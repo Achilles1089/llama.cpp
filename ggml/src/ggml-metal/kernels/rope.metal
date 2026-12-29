@@ -1,4 +1,5 @@
 #include "common.h"
+#include "dequantize.h"
 
 constant bool FC_rope_is_imrope [[function_constant(FC_ROPE + 0)]];
 constant bool FC_rope_is_back   [[function_constant(FC_ROPE + 1)]];
@@ -331,3 +332,158 @@ template [[host_name("kernel_rope_multi_f16")]] kernel kernel_rope_multi_t kerne
 
 template [[host_name("kernel_rope_vision_f32")]] kernel kernel_rope_vision_t kernel_rope_vision<float>;
 template [[host_name("kernel_rope_vision_f16")]] kernel kernel_rope_vision_t kernel_rope_vision<half>;
+
+// THE QWEN4 POOL STEP (Forge, 2026-12-28): SET_ROWS(CONCAT(k_raw, 0)) → GET_ROWS x4 → ADD x3 → SCALE → RMS_NORM * w → ROPE
+// → SET_ROWS for one token, in one threadgroup. Every old kernel boundary is a barrier over threadgroup or device memory, so
+// fast math cannot join two kernels' arithmetic; quantize = quantize_q8_0's text on either address space.
+template<typename P>
+static void qwen4_pool_quantize(P src, device block_q8_0 & dst) {
+#pragma METAL fp math_mode(safe)
+    float amax = 0.0f; // absolute max
+
+    for (int j = 0; j < QK8_0; j++) {
+        const float v = src[j];
+        amax = MAX(amax, fabs(v));
+    }
+
+    const float d = amax / ((1 << 7) - 1);
+    const float id = d ? 1.0f/d : 0.0f;
+
+    dst.d = d;
+
+    for (int j = 0; j < QK8_0; ++j) {
+        const float x0 = src[j]*id;
+
+        dst.qs[j] = round(x0);
+    }
+}
+
+kernel void kernel_qwen4_pool_step_q8_0(
+        constant ggml_metal_kargs_qwen4_pool_step & args,
+        device const float   * k_raw,
+        device const int64_t * k_idx,
+        device const int32_t * members,
+        device const float4  * norm_w,
+        device const int32_t * pos,
+        device const int64_t * rep,
+        device       char    * cache,
+        threadgroup  float   * sh [[threadgroup(0)]],
+        ushort  t    [[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int nb = args.dim/QK8_0;
+
+    // [k_raw | 0] → the token's own row
+    device block_q8_0 * row = (device block_q8_0 *) (cache + k_idx[0]*args.nb1);
+    if (t < nb) {
+        qwen4_pool_quantize(k_raw + t*QK8_0, row[t]);
+    } else if (t < 2*nb) {
+        row[t].d = 0.0h;
+        for (int j = 0; j < QK8_0; ++j) {
+            row[t].qs[j] = 0;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // the 4 member keys, dequantized as GET_ROWS does
+    for (int i = 0; i < 4; ++i) {
+        device const block_q8_0 & b = ((device const block_q8_0 *) (cache + members[i]*args.nb1))[t/QK8_0];
+        const float d = b.d;
+        sh[i*128 + t] = float(b.qs[t%QK8_0]) * d;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // CONT, ADD x3 (fused), SCALE
+    float acc = sh[t];
+    for (int i = 1; i < 4; ++i) {
+        acc += sh[i*128 + t];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sh[t] = acc;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float sc = 0.25f*sh[t];
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sh[t] = sc;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // kernel_rms_norm_mul_f32_4 at 32 float4: one simdgroup
+    if (sgitg == 0) {
+        const float4 x = ((threadgroup const float4 *) sh)[tiisg];
+
+        float sumf = 0.0f;
+        sumf += dot(x, x);
+        sumf = simd_sum(sumf);
+        sumf = simd_sum(tiisg == 0 ? sumf : 0.0f);
+
+        const float mean  = sumf/args.dim;
+        const float scale = 1.0f/sqrt(mean + args.eps);
+
+        ((threadgroup float4 *) sh)[32 + tiisg] = (x*scale)*norm_w[tiisg];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // kernel_rope_multi (imrope), one row at position pos[0..3]
+    {
+        threadgroup const float * src = sh + 128;
+        threadgroup       float * dst = sh + 256;
+
+        float corr_dims[2];
+        rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+
+        const float inv_ndims = -1.f/args.n_dims;
+
+        float cos_theta;
+        float sin_theta;
+
+        const int i0 = 2*t;
+        if (i0 < args.n_dims) {
+            const int iw = i0;
+            const int ic = iw/2;
+
+            const int sect_dims = args.sect_0 + args.sect_1 + args.sect_2 + args.sect_3;
+            const int sector    = ic % sect_dims;
+
+            float theta_base;
+            if (sector % 3 == 1 && sector < 3 * args.sect_1) { // h
+                theta_base = (float) pos[1];
+            } else if (sector % 3 == 2 && sector < 3 * args.sect_2) { // w
+                theta_base = (float) pos[2];
+            } else if (sector % 3 == 0 && sector < 3 * args.sect_0) { // t
+                theta_base = (float) pos[0];
+            } else { // e
+                theta_base = (float) pos[3];
+            }
+
+            const float theta = theta_base * pow(args.freq_base, inv_ndims*iw);
+
+            const float freq_factor = 1.0f;
+
+            rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+            const float x0 = src[ic];
+            const float x1 = src[ic + args.n_dims/2];
+
+            dst[ic]                 = x0*cos_theta - x1*sin_theta;
+            dst[ic + args.n_dims/2] = x0*sin_theta + x1*cos_theta;
+        } else if (i0 < args.dim) {
+            dst[i0]     = src[i0];
+            dst[i0 + 1] = src[i0 + 1];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (t < nb) {
+        qwen4_pool_quantize((threadgroup const float *) sh + 256 + t*QK8_0, ((device block_q8_0 *) (cache + rep[0]*args.nb1))[nb + t]);
+    }
+}

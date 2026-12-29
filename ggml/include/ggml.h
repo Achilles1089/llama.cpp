@@ -591,6 +591,7 @@ extern "C" {
         GGML_OP_QSA_SEL_IDX,
         GGML_OP_QWEN4_GDN_STEP,
         GGML_OP_QWEN4_MOE_STEP,
+        GGML_OP_QWEN4_POOL_STEP,
 
         GGML_OP_UNARY,
 
@@ -2848,6 +2849,22 @@ extern "C" {
             struct ggml_tensor  * sig,        // F32 [1, 1]
             struct ggml_tensor  * residual,   // F32 [n_embd, hc, 1]
             struct ggml_tensor  * post);      // F32 [hc, 1]
+
+    // THE QWEN4 POOL STEP (Forge, 2026-12-28): one token's upkeep of the QSA index cache, in place, bit-identical on Metal to
+    // the chain it replaces: row[k_idx] = [k_raw | 0]; the mean of the 4 member keys (read back from the cache), RMS norm *
+    // norm_w, multi-section RoPE → the pooled half of row[rep]. Returns a view of the cache, as ggml_set_rows does.
+    // `rope` = a ggml_rope_multi node whose op_params are taken (it is not computed).
+    GGML_API struct ggml_tensor * ggml_qwen4_pool_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cache,   // Q8_0 [2*dim, n_cells]
+            struct ggml_tensor  * k_raw,   // F32 [dim, 1]
+            struct ggml_tensor  * k_idx,   // I64 [1]
+            struct ggml_tensor  * members, // I32 [4]
+            struct ggml_tensor  * norm_w,  // F32 [dim]
+            struct ggml_tensor  * pos,     // I32 [4]
+            struct ggml_tensor  * rep,     // I64 [1]
+            const struct ggml_tensor * rope,
+            float                 eps);
 
     // debug mode (tools only): the scratch segment is written too
     GGML_API void ggml_qwen4_gdn_step_set_debug(struct ggml_tensor * step, bool on);

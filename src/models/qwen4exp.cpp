@@ -1021,14 +1021,41 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
+    bool pool_step_done = false;
 
+    // THE POOL STEP (Forge, 2026-12-28): at one token the index upkeep below — nine dependent levels in front of the lightning
+    // scores, on every token although only every kpool-th one completes a pool — is one op, bit-identical (tools/attnllama).
+    // QWEN4_POOL_STEP=0 = the chain.
+    static const bool pool_step_on = [] { const char * e = getenv("QWEN4_POOL_STEP"); return !(e && atoi(e) == 0); }();
+    if (pool_step_on && cparams.fused_pool_step && n_tokens == 1 && n_new == 1 && kpool == 4 && idx_dim == 128 && rope_type == LLAMA_ROPE_TYPE_IMROPE && cparams.offload_kqv &&
+        k_raw->type == GGML_TYPE_F32 && model.layers[il].index_k_norm->type == GGML_TYPE_F32 && cparams.cb_eval == nullptr) {
+        auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+        ggml_tensor * store = kpool_cache.storage();
+        if (store->type == GGML_TYPE_Q8_0 && store->ne[0] == 2*idx_dim && inp_kpool->k_idxs->type == GGML_TYPE_I64) {
+            ggml_tensor * rope = ggml_rope_multi(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, idx_dim, 1, 1), inp_kpool->new_pool_pos, nullptr,
+                    n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);   // its parameters only
+            ggml_tensor * step = ggml_qwen4_pool_step(ctx0, store, k_raw, inp_kpool->k_idxs, inp_kpool->new_pool_idxs,
+                    model.layers[il].index_k_norm, inp_kpool->new_pool_pos, inp_kpool->new_pool_rep, rope, hparams.f_norm_rms_eps);
+            cb(step, "indexer_pool_step", il);
+            ggml_build_forward_expand(gf, step);
+            pool_step_done = true;
+        }
+    }
+
+    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+    if (!pool_step_done) {
     ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
     ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
-    // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
-    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
+    // QWEN4_ABL "apool" (Forge, 2026-12-28): the pooled-key upkeep knocked out (timing only: the selection goes stale)
+    static const bool ab_pool = [] { const char * e = getenv("QWEN4_ABL"); return e && strstr(e, "apool"); }();
+    int keep_p = -1;
+    for (int i = 0; i < n_layer; ++i) { if (!hparams.is_recr(i)) { keep_p = i; break; } }
+
+    if (!ab_pool || il == keep_p) {
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, kpool*n_new));
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
@@ -1052,6 +1079,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    }
+    }
 
     // QWEN4_ABL "ascore" (Forge, 2026-12-04, the long-context profile): the context-sized part knocked out — no pooled-key
     // gather, no indexer q, no lightning scores, no top-k over n_pool; the first n_top_pool pools are picked (constant

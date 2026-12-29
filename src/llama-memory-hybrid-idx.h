@@ -138,6 +138,7 @@ public:
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
         // the pooled keys of every cell as [n_embd, 1, n_cells] rows, in place (ggml_lightning_indexer_ids reads them)
+        ggml_tensor * storage() const; // the whole row storage [2*n_embd, n_cells] (qwen4exp's pool step writes it in place)
         ggml_tensor * pooled_rows() const;
 
     private:

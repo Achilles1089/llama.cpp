@@ -2593,6 +2593,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale(ggml_
     return res;
 }
 
+// GGML_OP_QWEN4_POOL_STEP (Forge, 2026-12-28): the rope helpers' function constants as the imrope pipeline sets them
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qwen4_pool_step(ggml_metal_library_t lib) {
+    const char * name = "kernel_qwen4_pool_step_q8_0";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, true,  FC_ROPE + 0);
+        ggml_metal_cv_set_bool(cv, false, FC_ROPE + 1);
+
+        res = ggml_metal_library_compile_pipeline(lib, name, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_ROPE || op->op == GGML_OP_ROPE_BACK);
 

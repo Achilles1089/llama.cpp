@@ -1101,6 +1101,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QSA_SEL_IDX",
     "QWEN4_GDN_STEP",
     "QWEN4_MOE_STEP",
+    "QWEN4_POOL_STEP",
 
     "UNARY",
 
@@ -1118,7 +1119,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1222,6 +1223,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qsa_sel_idx(kq_mask, score, top_k, pool_idxs, tail_idxs)",
     "qwen4_gdn_step(qkv,z,b,a,...)",
     "qwen4_moe_step(...)",
+    "qwen4_pool_step(cache,k,...)",
 
     "unary(x)",
 
@@ -1239,7 +1241,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6701,6 +6703,46 @@ struct ggml_tensor * ggml_qwen4_hc_up_pre(
     result->src[0] = xn;
     result->src[1] = lo;
     result->src[2] = w_up;
+
+    return result;
+}
+
+// ggml_qwen4_pool_step (Forge, 2026-12-28)
+
+struct ggml_tensor * ggml_qwen4_pool_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cache,
+        struct ggml_tensor  * k_raw,
+        struct ggml_tensor  * k_idx,
+        struct ggml_tensor  * members,
+        struct ggml_tensor  * norm_w,
+        struct ggml_tensor  * pos,
+        struct ggml_tensor  * rep,
+        const struct ggml_tensor * rope,
+        float                 eps) {
+    const int64_t dim = k_raw->ne[0];
+    GGML_ASSERT(rope->op == GGML_OP_ROPE);
+    GGML_ASSERT(cache->type == GGML_TYPE_Q8_0 && cache->ne[0] == 2*dim && cache->ne[2] == 1 && cache->ne[3] == 1);
+    GGML_ASSERT(k_raw->type   == GGML_TYPE_F32 && ggml_nelements(k_raw) == dim);
+    GGML_ASSERT(k_idx->type   == GGML_TYPE_I64 && ggml_nelements(k_idx) == 1);
+    GGML_ASSERT(members->type == GGML_TYPE_I32 && ggml_nelements(members) == 4 && ggml_is_contiguous(members));
+    GGML_ASSERT(norm_w->type  == GGML_TYPE_F32 && ggml_nelements(norm_w) == dim);
+    GGML_ASSERT(pos->type     == GGML_TYPE_I32 && ggml_nelements(pos) == 4);
+    GGML_ASSERT(rep->type     == GGML_TYPE_I64 && ggml_nelements(rep) == 1);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, cache);
+
+    memcpy(result->op_params, rope->op_params, sizeof(result->op_params));
+    ggml_set_op_params_f32(result, 0, eps);   // slot 0 is rope's unused n_past
+
+    result->op     = GGML_OP_QWEN4_POOL_STEP;
+    result->src[0] = k_raw;
+    result->src[1] = k_idx;
+    result->src[2] = cache;
+    result->src[3] = members;
+    result->src[4] = norm_w;
+    result->src[5] = pos;
+    result->src[6] = rep;
 
     return result;
 }

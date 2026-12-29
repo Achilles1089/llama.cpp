@@ -1407,6 +1407,16 @@ typedef struct {   // GGML_OP_QWEN4_HC_UP_PRE (Forge, 2026-12-04)
     uint64_t nb_d1;
 } ggml_metal_kargs_qwen4_hc_up_pre;
 
+typedef struct {   // GGML_OP_QWEN4_POOL_STEP (Forge, 2026-12-28)
+    int32_t  dim;
+    int32_t  n_dims;
+    int32_t  n_ctx_orig;
+    float    eps;
+    float    freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    int32_t  sect_0, sect_1, sect_2, sect_3;
+    uint64_t nb1;        // row stride of the cache
+} ggml_metal_kargs_qwen4_pool_step;
+
 typedef struct {   // GGML_OP_QWEN4_MOE_STEP (Forge, 2026-12-28, MOE_STEP_SPEC)
     int32_t  ne00;       // weight row length
     int32_t  pad0;

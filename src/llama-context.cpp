@@ -366,6 +366,7 @@ llama_context::llama_context(
     cparams.fused_gdn_step = true;
     cparams.auto_fgdn_step = true;
     cparams.fused_moe_step = true;
+    cparams.fused_pool_step = true;
 
     cparams.fused_lid = true;
     cparams.auto_flid = false;
@@ -721,6 +722,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             LLAMA_LOG_INFO("%s: resolving fused Qwen4 GDN step support:\n", func);
             resolve(llm_fused_op_qwen4_gdn_step_probe, cparams.fused_gdn_step, /*metal_only =*/ true);
             cparams.fused_moe_step = cparams.fused_moe_step && qwen4_moe_step_supported(model);
+            // the pool step: every layer on Metal (it has no CPU implementation; the shapes are checked where it is built)
+            for (int il = 0; il < (int) model.hparams.n_layer(); ++il) {
+                ggml_backend_dev_t dev = model.dev_layer(il);
+                cparams.fused_pool_step = cparams.fused_pool_step && dev != nullptr &&
+                    strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0;
+            }
+            LLAMA_LOG_INFO("%s: fused Qwen4 pool step %s\n", func, cparams.fused_pool_step ? "enabled" : "not supported, disabled");
             LLAMA_LOG_INFO("%s: fused Qwen4 MoE step %s\n", func, cparams.fused_moe_step ? "enabled" : "not supported, disabled");
         }
         cparams.auto_fgdn_step = false;

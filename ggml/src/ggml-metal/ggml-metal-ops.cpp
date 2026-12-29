@@ -399,6 +399,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_qwen4_moe_step(ctx, idx);
             } break;
+        case GGML_OP_QWEN4_POOL_STEP:
+            {
+                n_fuse = ggml_metal_op_qwen4_pool_step(ctx, idx);
+            } break;
         case GGML_OP_SOLVE_TRI:
             {
                 n_fuse = ggml_metal_op_solve_tri(ctx, idx);
@@ -2300,6 +2304,48 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
 
     return n_fuse;
+}
+
+// GGML_OP_QWEN4_POOL_STEP (Forge, 2026-12-28): one 128-thread threadgroup for the nine dependent levels of the index upkeep
+int ggml_metal_op_qwen4_pool_step(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    auto pipeline = ggml_metal_library_get_pipeline_qwen4_pool_step(ctx->lib);
+    GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 128);
+
+    ggml_metal_kargs_qwen4_pool_step args = {
+        /*.dim         =*/ (int32_t) op->src[0]->ne[0],
+        /*.n_dims      =*/ ggml_get_op_params_i32(op, 1),
+        /*.n_ctx_orig  =*/ ggml_get_op_params_i32(op, 4),
+        /*.eps         =*/ ggml_get_op_params_f32(op, 0),
+        /*.freq_base   =*/ ggml_get_op_params_f32(op, 5),
+        /*.freq_scale  =*/ ggml_get_op_params_f32(op, 6),
+        /*.ext_factor  =*/ ggml_get_op_params_f32(op, 7),
+        /*.attn_factor =*/ ggml_get_op_params_f32(op, 8),
+        /*.beta_fast   =*/ ggml_get_op_params_f32(op, 9),
+        /*.beta_slow   =*/ ggml_get_op_params_f32(op, 10),
+        /*.sect_0      =*/ ggml_get_op_params_i32(op, 11),
+        /*.sect_1      =*/ ggml_get_op_params_i32(op, 12),
+        /*.sect_2      =*/ ggml_get_op_params_i32(op, 13),
+        /*.sect_3      =*/ ggml_get_op_params_i32(op, 14),
+        /*.nb1         =*/ op->nb[1],
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[6]), 6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         7);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 4*128*sizeof(float), 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 128, 1, 1);
+
+    return 1;
 }
 
 // GGML_OP_QWEN4_MOE_STEP (Forge, 2026-12-28, MOE_STEP_SPEC): form 0 = the routed gate + up mat-vecs and their SwiGLU (two
@@ -4837,6 +4883,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             nsg = 1;
             while (2*nwg*nsg*ncpsg < ne11 && nsg < 4) {
                 nsg *= 2;
+            }
+        }
+
+        // FA_SPLIT_NSG (Forge, 2026-12-28, timing only): simdgroups per split of the sparse one-token path
+        {
+            static const int nsg_force = [] { const char * e = getenv("FA_SPLIT_NSG"); return e ? atoi(e) : 0; }();
+            if (nsg_force > 0 && use_sparse && ne01 == 1) {
+                nsg = nsg_force;
             }
         }
 
