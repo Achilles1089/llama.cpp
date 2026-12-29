@@ -570,13 +570,17 @@ static void ggml_backend_metal_event_wait(ggml_backend_t backend, ggml_backend_e
 static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(params && params->add_alloc_dep);
 
-    // keep the MoE weighted-reduction inputs alive until the fused output so the
-    // allocator cannot reuse them while the fused kernel is still reading them
-    ggml_metal_fusion_add_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
-
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
     ggml_metal_graph_optimize(ctx, cgraph);
+
+    // keep the MoE weighted-reduction inputs alive until the fused output so the
+    // allocator cannot reuse them while the fused kernel is still reading them
+    //
+    // add the deps after the reorder (upstream #35978): they match by op type only, so they also cover nodes that do
+    // not fuse and that the reorder can separate; added before it, a dep can point to a node that runs before the
+    // tensor it keeps, and the allocator gives two live tensors the same memory
+    ggml_metal_fusion_add_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
 }
 
 static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {
