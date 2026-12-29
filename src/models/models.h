@@ -2583,6 +2583,13 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // one token's MoE block + its hyper-connection combine as THE MOE STEP; nullptr = not possible here, build the chain
+        ggml_tensor * build_layer_moe_step(
+                    ggml_tensor * residual,
+                    ggml_tensor * cur,
+                    ggml_tensor * inject,
+                            int   il);
+
         // set by build_hc_mix: the inject weights it handed over are already 2·sigmoid'ed (the fused mixer)
         bool hc_inject_act = false;
 

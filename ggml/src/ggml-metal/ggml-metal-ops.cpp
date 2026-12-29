@@ -395,6 +395,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_qwen4_gdn_step(ctx, idx);
             } break;
+        case GGML_OP_QWEN4_MOE_STEP:
+            {
+                n_fuse = ggml_metal_op_qwen4_moe_step(ctx, idx);
+            } break;
         case GGML_OP_SOLVE_TRI:
             {
                 n_fuse = ggml_metal_op_solve_tri(ctx, idx);
@@ -2296,6 +2300,57 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
 
     return n_fuse;
+}
+
+// GGML_OP_QWEN4_MOE_STEP (Forge, 2026-12-28, MOE_STEP_SPEC): form 0 = the routed gate + up mat-vecs and their SwiGLU (two
+// 4-row threadgroups of today's expert mat-vec glued together), form 1 = the routed and shared down mat-vecs, the weighted
+// expert sum, the shared gate, the FFN add and the hyper-connection combine. tools/moebench: 7 dependent levels -> 4.
+int ggml_metal_op_qwen4_moe_step(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const bool down = ggml_get_op_params_i32(op, 0) == 1;
+    const char * name = down ? "kernel_qwen4_moe_down_hc_q8_0" : "kernel_qwen4_moe_gate_up_q8_0";
+
+    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    }
+
+    const int nsg = down ? 9 : 8;
+    GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 32*nsg);
+
+    const ggml_tensor * b = op->src[down ? 4 : 1];
+
+    ggml_metal_kargs_qwen4_moe_step args = {
+        /*.ne00  =*/ (int32_t) op->src[0]->ne[0],
+        /*.pad0  =*/ 0,
+        /*.nb_a1 =*/ op->src[0]->nb[1],
+        /*.nb_a2 =*/ op->src[0]->nb[2],
+        /*.nb_b1 =*/ b->nb[1],
+        /*.nb_b2 =*/ b->nb[2],
+        /*.nb_r1 =*/ down ? op->src[7]->nb[1] : 0,
+        /*.nb_d1 =*/ op->nb[1],
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+
+    const int n_src = down ? 9 : 4;
+    for (int i = 0; i < n_src; ++i) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[i]), 1 + i);
+    }
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 1 + n_src);
+
+    if (down) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(9*8*sizeof(float), 16), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) (op->ne[0]/8), 1, 1, 32, nsg, 1);
+    } else {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*4*32*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) (op->ne[0]/4), 1, (int) op->ne[1], 32, nsg, 1);
+    }
+
+    return 1;
 }
 
 // GGML_OP_QWEN4_GDN_STEP (Forge, 2026-12-05, GDN_STEP_SPEC §4.7): one dispatch (K1) or two (K2: R row blocks per head at

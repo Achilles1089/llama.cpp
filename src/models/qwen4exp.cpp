@@ -377,6 +377,17 @@ static bool qwen4_gdn_step() {
     return v;
 }
 
+// THE MOE STEP switch (Forge, 2026-12-28, MOE_STEP_SPEC): at one token the experts run as two merged ops (routed gate + up
+// + SwiGLU; routed + shared down, the weighted sum, the shared gate, the add and the combine) — 4 dependent levels instead
+// of 7, bit-identical (tools/moebench, tools/gdnllama). QWEN4_MOE_STEP=0 = today's chain, byte for byte. Read once.
+static bool qwen4_moe_step() {
+    static const bool v = [] {
+        const char * e = getenv("QWEN4_MOE_STEP");
+        return !(e && atoi(e) == 0);
+    }();
+    return v;
+}
+
 // QWEN4_GDN_OUT2D (Forge, 2026-12-04, the kernel campaign): the output projection takes ONE 2-D matrix of every token —
 // [d_inner, n_seq_tokens*n_seqs] — not a 3-D batch: as [d_inner, 1, n_seqs] a swarm step's 16 sequences ran 16 mat-vecs
 // that each read the whole weight (0.4 ms a layer on the M1 Max). Default ON; =0 = the 3-D batch. Read once per process.
@@ -523,6 +534,82 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_moe_step(
+        ggml_tensor * residual,
+        ggml_tensor * cur,
+        ggml_tensor * inject,
+        int           il) {
+    const auto & L = model.layers[il];
+
+    // the plain Q8_0 path only: no LoRA, no scales, no clamps, no expert cache, no callback that reads the tensors inside
+    const bool ok = qwen4_moe_step() && cparams.fused_moe_step && cparams.fused_dsv4_hc_post &&
+        inject != nullptr && hc_inject_act && residual->ne[2] == 1 && ggml_nrows(cur) == 1 && residual->ne[1] == 4 &&
+        cparams.cb_eval == nullptr && (loras == nullptr || loras->empty()) && cparams.moe_cache_size == 0 &&
+        n_expert_used == 8 && hparams.n_expert_used(il) == 8 && hparams.n_expert_groups <= 1 &&
+        (hparams.expert_weights_scale == 0.0f || hparams.expert_weights_scale == 1.0f) &&
+        hparams.swiglu_clamp_exp[il] <= 1e-6f && hparams.swiglu_clamp_shexp[il] <= 1e-6f &&
+        L.ffn_gate_up_exps == nullptr && L.ffn_gate_exps && L.ffn_up_exps && L.ffn_down_exps &&
+        L.ffn_gate_shexp && L.ffn_up_shexp && L.ffn_down_shexp && L.ffn_gate_inp_shexp &&
+        !L.ffn_up_exps_s && !L.ffn_gate_exps_s && !L.ffn_down_exps_s &&
+        !L.ffn_up_shexp_s && !L.ffn_gate_shexp_s && !L.ffn_down_shexp_s &&
+        L.ffn_gate_exps->type == GGML_TYPE_Q8_0 && L.ffn_up_exps->type == GGML_TYPE_Q8_0 &&
+        L.ffn_down_exps->type == GGML_TYPE_Q8_0 && L.ffn_down_shexp->type == GGML_TYPE_Q8_0 &&
+        L.ffn_gate_exps->ne[0] == 2048 && L.ffn_down_exps->ne[0] == 512 && L.ffn_down_shexp->ne[0] == 512;
+    if (!ok) {
+        return nullptr;
+    }
+
+    // level 1: everything that reads only the mixed input
+    ggml_tensor * logits = build_lora_mm(L.ffn_gate_inp, cur);
+    cb(logits, "ffn_moe_logits", il);
+    ggml_tensor * g_sh = build_lora_mm(L.ffn_gate_shexp, cur);
+    cb(g_sh, "ffn_gate", il);
+    ggml_tensor * u_sh = build_lora_mm(L.ffn_up_shexp, cur);
+    cb(u_sh, "ffn_up", il);
+    ggml_tensor * s_sh = build_lora_mm(L.ffn_gate_inp_shexp, cur);
+    cb(s_sh, "shared_expert_gate", il);
+    for (ggml_tensor * t : { logits, g_sh, u_sh, s_sh }) {
+        ggml_build_forward_expand(gf, t);
+    }
+
+    // level 2: the routing (build_moe_ffn's nodes in its order, so TOPK_MOE matches), the shared expert's activations
+    ggml_tensor * probs = ggml_soft_max(ctx0, logits);
+    cb(probs, "ffn_moe_probs", il);
+    ggml_tensor * ids = ggml_argsort_top_k(ctx0, probs, n_expert_used);
+    cb(ids->src[0], "ffn_moe_argsort", il);
+    cb(ids, "ffn_moe_topk", il);
+    probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, 1);
+    ggml_tensor * w = ggml_get_rows(ctx0, probs, ids);
+    cb(w, "ffn_moe_weights", il);
+    w = ggml_reshape_2d(ctx0, w, n_expert_used, 1);
+    ggml_tensor * w_sum = ggml_sum_rows(ctx0, w);
+    cb(w_sum, "ffn_moe_weights_sum", il);
+    w_sum = ggml_clamp(ctx0, w_sum, 6.103515625e-5, INFINITY);
+    cb(w_sum, "ffn_moe_weights_sum_clamped", il);
+    w = ggml_div(ctx0, w, w_sum);
+    cb(w, "ffn_moe_weights_norm", il);
+    w = ggml_reshape_3d(ctx0, w, 1, n_expert_used, 1);
+    ggml_build_forward_expand(gf, w);
+
+    ggml_tensor * h_sh = ggml_swiglu_split(ctx0, g_sh, u_sh);
+    cb(h_sh, "ffn_swiglu", il);
+    ggml_build_forward_expand(gf, h_sh);
+    ggml_tensor * sig = ggml_sigmoid(ctx0, s_sh);
+    cb(sig, "shared_expert_gate_sigmoid", il);
+    ggml_build_forward_expand(gf, sig);
+
+    // levels 3 and 4
+    ggml_tensor * h = ggml_qwen4_moe_gate_up(ctx0, L.ffn_gate_exps, L.ffn_up_exps, cur, ids);
+    cb(h, "ffn_moe_gate_up_step", il);
+    res->add_fused_node({LLM_FUSED_OP_QWEN4_MOE_STEP, h, il});
+
+    ggml_tensor * out = ggml_qwen4_moe_down_hc(ctx0, L.ffn_down_exps, h, ids, w, L.ffn_down_shexp, h_sh, sig, residual, inject);
+    res->add_fused_node({LLM_FUSED_OP_QWEN4_MOE_STEP, out, il});
+    ggml_build_forward_expand(gf, out);
+
+    return out;
+}
+
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -640,6 +727,14 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_ffn_inject,
                 model.layers[il].hc_ffn_down_inject,
                 &inject, il);
+
+        if (!abl_hc && !abl_moe) {
+            if (ggml_tensor * out = build_layer_moe_step(res_hc, cur, inject, il)) {
+                res_hc = out;
+                cb(res_hc, "l_last", il);
+                continue;
+            }
+        }
 
         cur = abl_moe ? ggml_scale(ctx0, cur, 0.0f) : build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);

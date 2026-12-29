@@ -3593,3 +3593,181 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+
+// THE QWEN4 MOE STEP (Forge, 2026-12-28, MOE_STEP_SPEC, tools/moebench): one token's experts in two kernels instead of six
+// dependent levels, the same bits. qwen4_moe_q8_dot = the block loop of kernel_mul_mv_q8_0_f32_impl at NSG simdgroups
+// (sg = this one, real or emulated); every old kernel boundary stays an opaque hand-off (threadgroup memory or a shuffle),
+// so fast math cannot join two kernels' arithmetic.
+template<short NR0, short NSG>
+static inline void qwen4_moe_q8_dot(int ne00, uint64_t nb01, device const char * src0, device const float * y, int r0, ushort tiisg, short sg, thread float * sumf) {
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const int nb = ne00/QK8_0;
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        ax[row] = (device const block_q8_0 *) (src0 + (r0 + row)*nb01);
+    }
+
+    const short ix = tiisg/(NW/NQ);
+    const short il = tiisg%(NW/NQ);
+
+    const int ib0 = sg*NQ + ix;
+
+    float yl[NQ];
+
+    device const float * yb = y + ib0*QK8_0 + il*NQ;
+
+    for (int ib = ib0; ib < nb; ib += NSG*NQ) {
+        for (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq*ax[row][ib].d;
+        }
+
+        yb += NSG*NQ*QK8_0;
+    }
+}
+
+// simdgroups 0-3 = today's 4-row gate threadgroup, 4-7 = the up one; then kernel_swiglu's expression
+kernel void kernel_qwen4_moe_gate_up_q8_0(
+        constant ggml_metal_kargs_qwen4_moe_step & args,
+        device const char    * wg,
+        device const char    * wu,
+        device const float   * x,
+        device const int32_t * ids,
+        device       float   * dst,
+        threadgroup  float   * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short ksg = sgitg%4;
+    const bool  up  = sgitg >= 4;
+    const int   r0  = tgpig.x*4;
+    const int   il  = tgpig.z;
+
+    const uint64_t e = (uint64_t) ids[il];
+
+    threadgroup float * my = shmem + (up ? 128 : 0);
+
+    if (ksg == 0) {
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            my[32*r + tiisg] = 0.0f;
+        }
+    }
+
+    float sumf[4] = { 0.f };
+    qwen4_moe_q8_dot<4, 4>(args.ne00, up ? args.nb_b1 : args.nb_a1, up ? wu + e*args.nb_b2 : wg + e*args.nb_a2, x, r0, tiisg, ksg, sumf);
+
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        sumf[r] = simd_sum(sumf[r]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            my[32*r + ksg] = sumf[r];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!up) {
+        const float x0 = simd_sum(shmem[      32*sgitg + tiisg]);
+        const float x1 = simd_sum(shmem[128 + 32*sgitg + tiisg]);
+
+        if (tiisg == 0) {
+            const float silu = x0 / (1.0f + exp(-x0));
+
+            dst[il*(args.nb_d1/sizeof(float)) + r0 + sgitg] = silu*x1;
+        }
+    }
+}
+
+// simdgroups 0-7 = one routed expert each, 8 = the shared one, 8 rows a threadgroup, today's 2-simdgroup sum emulated in
+// one; simdgroup 0 then runs kernel_moe_reduce_f32, the shared gate's MUL, the ADD and kernel_dsv4_hc_post_nocomb
+kernel void kernel_qwen4_moe_down_hc_q8_0(
+        constant ggml_metal_kargs_qwen4_moe_step & args,
+        device const char    * wd,
+        device const float   * h,
+        device const int32_t * ids,
+        device const float   * w,
+        device const char    * ws,
+        device const float   * hs,
+        device const float   * sig,
+        device const char    * residual,
+        device const float   * post,
+        device       char    * dst,
+        threadgroup  float   * part [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short R      = 8;
+    constexpr short n_used = 8;
+
+    const int   r0     = tgpig.x*R;
+    const bool  shared = sgitg == n_used;
+    const float sv     = sig[0];
+
+    device const char  * base = shared ? ws : wd + (uint64_t) ids[sgitg]*args.nb_a2;
+    device const float * y    = shared ? hs : h + sgitg*args.ne00;
+    const uint64_t       nb1  = shared ? args.nb_b1 : args.nb_a1;
+
+    float s0[R] = { 0.f };
+    float s1[R] = { 0.f };
+    qwen4_moe_q8_dot<R, 2>(args.ne00, nb1, base, y, r0, tiisg, 0, s0);
+    qwen4_moe_q8_dot<R, 2>(args.ne00, nb1, base, y, r0, tiisg, 1, s1);
+
+    float yr[R];
+    FOR_UNROLL (short r = 0; r < R; ++r) {
+        const float p0 = simd_sum(s0[r]);
+        const float p1 = simd_sum(s1[r]);
+        yr[r] = simd_sum(tiisg == 0 ? p0 : (tiisg == 1 ? p1 : 0.0f));
+    }
+
+    if (tiisg == 0) {
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            part[sgitg*R + r] = shared ? yr[r]*sv : yr[r];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg != 0) {
+        return;
+    }
+
+    float rv = 0.0f;
+    float pv = 0.0f;
+    if (tiisg < 4*R) {
+        rv = *(device const float *) (residual + (tiisg%4)*args.nb_r1 + (r0 + tiisg/4)*sizeof(float));
+        pv = post[tiisg%4];
+    }
+
+    float mo = 0.0f;
+    if (tiisg < R) {
+        float sum = 0.0f;
+        FOR_UNROLL (int e = 0; e < n_used; ++e) {
+            sum += part[e*R + tiisg] * w[e];
+        }
+        mo = sum;
+    }
+
+    const float mov = simd_shuffle(mo, tiisg/4);
+
+    if (tiisg < 4*R) {
+        const float xv = mov + part[n_used*R + tiisg/4];
+        *(device float *) (dst + (tiisg%4)*args.nb_d1 + (r0 + tiisg/4)*sizeof(float)) = xv*pv + rv;
+    }
+}

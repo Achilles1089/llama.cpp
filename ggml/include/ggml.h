@@ -590,6 +590,7 @@ extern "C" {
         GGML_OP_QWEN4_HC_UP_PRE,
         GGML_OP_QSA_SEL_IDX,
         GGML_OP_QWEN4_GDN_STEP,
+        GGML_OP_QWEN4_MOE_STEP,
 
         GGML_OP_UNARY,
 
@@ -2822,6 +2823,31 @@ extern "C" {
             float                 eps_l2,   // f_norm_rms_eps / S_v, as build_gdn_l2_norm computes it
             float                 scale_l2, // 1.0f / sqrtf((float) S_v), as build_gdn_l2_norm computes it
             float                 eps_norm);// f_norm_rms_eps
+
+    // THE QWEN4 MOE STEP (Forge, 2026-12-28, MOE_STEP_SPEC): one token's MoE block in two merged ops, bit-identical on
+    // Metal to the chains they replace
+    //   gate_up: silu(gate_e x) * (up_e x) for the n_used routed experts → [n_ff, n_used, 1] F32
+    //            = SWIGLU(MUL_MAT_ID(gate_exps), MUL_MAT_ID(up_exps))
+    GGML_API struct ggml_tensor * ggml_qwen4_moe_gate_up(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate_exps, // [n_embd, n_ff, n_expert]
+            struct ggml_tensor  * up_exps,   // [n_embd, n_ff, n_expert]
+            struct ggml_tensor  * x,         // F32 [n_embd, 1]
+            struct ggml_tensor  * ids);      // I32 [n_used, 1]
+
+    //   down_hc: y = sum_e w_e*(down_e h_e) + sig*(down_shexp h_sh), then the hyper-connection combine y*post_c + residual_c
+    //            → [n_embd, hc, 1] F32
+    GGML_API struct ggml_tensor * ggml_qwen4_moe_down_hc(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * down_exps,  // [n_ff, n_embd, n_expert]
+            struct ggml_tensor  * h,          // F32 [n_ff, n_used, 1]
+            struct ggml_tensor  * ids,        // I32 [n_used, 1]
+            struct ggml_tensor  * w,          // F32, n_used elements
+            struct ggml_tensor  * down_shexp, // [n_ff, n_embd]
+            struct ggml_tensor  * h_sh,       // F32 [n_ff, 1]
+            struct ggml_tensor  * sig,        // F32 [1, 1]
+            struct ggml_tensor  * residual,   // F32 [n_embd, hc, 1]
+            struct ggml_tensor  * post);      // F32 [hc, 1]
 
     // debug mode (tools only): the scratch segment is written too
     GGML_API void ggml_qwen4_gdn_step_set_debug(struct ggml_tensor * step, bool on);

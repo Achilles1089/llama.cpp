@@ -1100,6 +1100,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QWEN4_HC_UP_PRE",
     "QSA_SEL_IDX",
     "QWEN4_GDN_STEP",
+    "QWEN4_MOE_STEP",
 
     "UNARY",
 
@@ -1117,7 +1118,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1220,6 +1221,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qwen4_hc_up_pre(xn, lo, w_up)",
     "qsa_sel_idx(kq_mask, score, top_k, pool_idxs, tail_idxs)",
     "qwen4_gdn_step(qkv,z,b,a,...)",
+    "qwen4_moe_step(...)",
 
     "unary(x)",
 
@@ -1237,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6699,6 +6701,70 @@ struct ggml_tensor * ggml_qwen4_hc_up_pre(
     result->src[0] = xn;
     result->src[1] = lo;
     result->src[2] = w_up;
+
+    return result;
+}
+
+// ggml_qwen4_moe_gate_up / ggml_qwen4_moe_down_hc (Forge, 2026-12-28, MOE_STEP_SPEC): op_params[0] = form (0 gate_up, 1 down_hc)
+
+struct ggml_tensor * ggml_qwen4_moe_gate_up(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate_exps,
+        struct ggml_tensor  * up_exps,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(ggml_are_same_shape(gate_exps, up_exps) && gate_exps->type == up_exps->type);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(x->ne[0] == gate_exps->ne[0] && ggml_nrows(x) == 1 && ggml_nrows(ids) == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gate_exps->ne[1], ids->ne[0], 1);
+
+    ggml_set_op_params_i32(result, 0, 0);
+
+    result->op     = GGML_OP_QWEN4_MOE_STEP;
+    result->src[0] = gate_exps;
+    result->src[1] = up_exps;
+    result->src[2] = x;
+    result->src[3] = ids;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_qwen4_moe_down_hc(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * down_exps,
+        struct ggml_tensor  * h,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * down_shexp,
+        struct ggml_tensor  * h_sh,
+        struct ggml_tensor  * sig,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post) {
+    const int64_t n_ff = down_exps->ne[0], n_embd = down_exps->ne[1], n_used = ids->ne[0];
+    GGML_ASSERT(down_shexp->type == down_exps->type && down_shexp->ne[0] == n_ff && down_shexp->ne[1] == n_embd);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_nrows(ids) == 1);
+    GGML_ASSERT(h->type        == GGML_TYPE_F32 && h->ne[0] == n_ff && h->ne[1] == n_used && ggml_nrows(h) == n_used && ggml_is_contiguous(h));
+    GGML_ASSERT(w->type        == GGML_TYPE_F32 && ggml_nelements(w) == n_used && ggml_is_contiguous(w));
+    GGML_ASSERT(h_sh->type     == GGML_TYPE_F32 && ggml_nelements(h_sh) == n_ff && ggml_is_contiguous(h_sh));
+    GGML_ASSERT(sig->type      == GGML_TYPE_F32 && ggml_nelements(sig) == 1);
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 && residual->ne[0] == n_embd && residual->ne[2] == 1 && residual->ne[3] == 1);
+    GGML_ASSERT(post->type     == GGML_TYPE_F32 && post->ne[0] == residual->ne[1] && ggml_nrows(post) == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, residual->ne[1], 1);
+
+    ggml_set_op_params_i32(result, 0, 1);
+
+    result->op     = GGML_OP_QWEN4_MOE_STEP;
+    result->src[0] = down_exps;
+    result->src[1] = h;
+    result->src[2] = ids;
+    result->src[3] = w;
+    result->src[4] = down_shexp;
+    result->src[5] = h_sh;
+    result->src[6] = sig;
+    result->src[7] = residual;
+    result->src[8] = post;
 
     return result;
 }

@@ -11733,6 +11733,66 @@ void ggml_compute_forward_qwen4_hc_up_pre(
     }
 }
 
+// THE QWEN4 MOE STEP (Forge, 2026-12-28, MOE_STEP_SPEC): the reference the Metal kernels are tested against
+static float qwen4_moe_dot(const ggml_tensor * m, int64_t row, int64_t mat, const float * x, float * tmp) {
+    const char * p = (const char *) m->data + mat*m->nb[2] + row*m->nb[1];
+    if (m->type == GGML_TYPE_F32) {
+        memcpy(tmp, p, m->ne[0]*sizeof(float));
+    } else {
+        ggml_get_type_traits(m->type)->to_float(p, tmp, m->ne[0]);
+    }
+    double acc = 0.0;
+    for (int64_t i = 0; i < m->ne[0]; ++i) {
+        acc += (double) tmp[i]*x[i];
+    }
+    return (float) acc;
+}
+
+void ggml_compute_forward_qwen4_moe_step(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    std::vector<float> tmp(dst->src[0]->ne[0]);
+
+    if (ggml_get_op_params_i32(dst, 0) == 0) {
+        const ggml_tensor * gate = dst->src[0];
+        const ggml_tensor * up   = dst->src[1];
+        const float   * x   = (const float   *) dst->src[2]->data;
+        const int32_t * ids = (const int32_t *) dst->src[3]->data;
+        const int64_t n_ff = dst->ne[0];
+
+        for (int64_t i = params->ith; i < ggml_nelements(dst); i += params->nth) {
+            const float g = qwen4_moe_dot(gate, i%n_ff, ids[i/n_ff], x, tmp.data());
+            const float u = qwen4_moe_dot(up,   i%n_ff, ids[i/n_ff], x, tmp.data());
+            ((float *) dst->data)[i] = g/(1.0f + expf(-g))*u;
+        }
+        return;
+    }
+
+    const ggml_tensor * down = dst->src[0];
+    const ggml_tensor * ws   = dst->src[4];
+    const ggml_tensor * res  = dst->src[7];
+    const ggml_tensor * post = dst->src[8];
+    const float   * h   = (const float   *) dst->src[1]->data;
+    const int32_t * ids = (const int32_t *) dst->src[2]->data;
+    const float   * w   = (const float   *) dst->src[3]->data;
+    const float   * hs  = (const float   *) dst->src[5]->data;
+    const float     sig = *(const float  *) dst->src[6]->data;
+    const int64_t n_used = dst->src[2]->ne[0], n_ff = down->ne[0];
+
+    for (int64_t i = params->ith; i < dst->ne[0]; i += params->nth) {
+        float y = 0.0f;
+        for (int64_t e = 0; e < n_used; ++e) {
+            y += qwen4_moe_dot(down, i, ids[e], h + e*n_ff, tmp.data())*w[e];
+        }
+        y += qwen4_moe_dot(ws, i, 0, hs, tmp.data())*sig;
+        for (int64_t c = 0; c < dst->ne[1]; ++c) {
+            const float p = *(const float *) ((const char *) post->data + c*post->nb[0]);
+            const float r = *(const float *) ((const char *) res->data + c*res->nb[1] + i*res->nb[0]);
+            *(float *) ((char *) dst->data + c*dst->nb[1] + i*dst->nb[0]) = y*p + r;
+        }
+    }
+}
+
 // THE QWEN4 GDN DECODE STEP (Forge, 2026-12-05, GDN_STEP_SPEC §4.3): the reference the Metal kernel is tested against.
 // f32 math in plain loop order, one task per (sequence, value head) — an NMSE reference, not a bit target (the Metal
 // step's bit target is today's Metal chain). Every task writes disjoint parts of dst: its o and state rows, the conv tail

@@ -2122,6 +2122,21 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return true;
         case GGML_OP_GATED_DELTA_NET:
             return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
+        case GGML_OP_QWEN4_MOE_STEP:
+            {
+                // exactly Qwen4's shapes: the kernels carry the reduction shape the mat-vecs they replace use there
+                // (4 rows x 4 simdgroups at 2048 inputs, 8 rows x 2 simdgroups at 512), so the bits are the same
+                if (!has_simdgroup_reduction || op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(op)) {
+                    return false;
+                }
+                struct ggml_tensor * const * s = op->src;
+                if (ggml_get_op_params_i32(op, 0) == 0) {
+                    return s[1]->type == GGML_TYPE_Q8_0 && s[2]->type == GGML_TYPE_F32 && s[3]->type == GGML_TYPE_I32 &&
+                        s[0]->ne[0] == 2048 && s[0]->ne[1] % 4 == 0 && s[2]->nb[0] == 4 && s[3]->nb[0] == 4;
+                }
+                return s[4]->type == GGML_TYPE_Q8_0 && s[0]->ne[0] == 512 && s[0]->ne[1] % 8 == 0 && s[2]->ne[0] == 8 &&
+                    s[2]->nb[0] == 4 && s[7]->ne[1] == 4 && s[7]->nb[0] == 4 && s[8]->nb[0] == 4;
+            }
         case GGML_OP_QWEN4_GDN_STEP:
             {
                 // GDN_STEP_SPEC §4.4: F32 everywhere, Qwen4's head size and conv width, and 16-byte rows and view offsets

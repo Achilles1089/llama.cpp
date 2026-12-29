@@ -5589,6 +5589,54 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 //     the very rows it writes; gather mode reads GET_ROWS copies of other rows of the same caches (a permuted s_copy).
 //     Compared: both CPYs, o and both WHOLE caches afterwards; the fusion must fire once (the fusion stats API).
 //   D: shapes and types the Metal kernel does not take (S_v 64, nc 3, F16 conv_w, H_v % 4 != 0): not supported, no crash.
+static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, float amax);
+
+// GGML_OP_QWEN4_MOE_STEP (Forge, 2026-12-28, MOE_STEP_SPEC): one token's experts, both merged ops in a row
+struct test_qwen4_moe_step : public test_case {
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   n_ff;
+    const int       n_mats;
+    const int       n_used;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, n_embd, n_ff, n_mats, n_used);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_qwen4_moe_step(ggml_type type = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t n_ff = 512, int n_mats = 16, int n_used = 8)
+        : type(type), n_embd(n_embd), n_ff(n_ff), n_mats(n_mats), n_used(n_used) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
+        ggml_tensor * up   = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
+        ggml_tensor * down = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_mats);
+        ggml_tensor * ws   = ggml_new_tensor_2d(ctx, type, n_ff, n_embd);
+        ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+        ggml_tensor * hs   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ff, 1);
+        ggml_tensor * w    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, 1);
+        ggml_tensor * sig  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1);
+        ggml_tensor * res  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, 1);
+        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1);
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, 1);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * sel  = ggml_view_2d(ctx, ids, n_used, 1, ids->nb[1], 0);
+
+        ggml_tensor * h   = ggml_qwen4_moe_gate_up(ctx, gate, up, x, sel);
+        ggml_set_name(h, "h");
+        ggml_tensor * out = ggml_qwen4_moe_down_hc(ctx, down, h, sel, w, ws, hs, sig, res, post);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, 1.0f);
+    }
+};
+
 struct test_qwen4_gdn_step : public test_case {
     const int64_t   h_k;
     const int64_t   h_v;
@@ -12961,6 +13009,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_qwen4_gdn_step(16, 32, 128, 4, n_seqs, kv_head, 0));
         }
     }
+    test_cases.emplace_back(new test_qwen4_moe_step());
+    test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q8_0, 2048, 512, 256));
+    test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q8_0, 1024, 512));           // no Metal kernel: must be refused
+    test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q8_0, 2048, 512, 16, 4));    // down_hc wants 8 experts
+    test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q6_K, 2048, 512));
     test_cases.emplace_back(new test_qwen4_gdn_step(2, 4, 128, 4, 1, 0, 0));
     test_cases.emplace_back(new test_qwen4_gdn_step(2, 4, 128, 4, 3, 1, 0));
     test_cases.emplace_back(new test_qwen4_gdn_step(16, 32, 128, 4, 1, 0, 0, GGML_TYPE_F32, true));

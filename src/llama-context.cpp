@@ -173,6 +173,12 @@ static const llm_fused_op_probe llm_fused_op_qwen4_gdn_step_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_qwen4_moe_step_probe = {
+    /*.op               =*/ LLM_FUSED_OP_QWEN4_MOE_STEP,
+    /*.name             =*/ "fused Qwen4 MoE step",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -330,6 +336,7 @@ llama_context::llama_context(
 
     cparams.fused_gdn_step = true;
     cparams.auto_fgdn_step = true;
+    cparams.fused_moe_step = true;
 
     cparams.fused_lid = true;
     cparams.auto_flid = false;
@@ -684,6 +691,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         if (model.arch == LLM_ARCH_QWEN4EXP) {
             LLAMA_LOG_INFO("%s: resolving fused Qwen4 GDN step support:\n", func);
             resolve(llm_fused_op_qwen4_gdn_step_probe, cparams.fused_gdn_step, /*metal_only =*/ true);
+            // the MoE step exists only in a one-token graph: probe it there, whatever the slot count
+            const uint32_t n_seqs_all = n_seqs;
+            n_seqs = 1;
+            resolve(llm_fused_op_qwen4_moe_step_probe, cparams.fused_moe_step, /*metal_only =*/ true);
+            n_seqs = n_seqs_all;
         }
         cparams.auto_fgdn_step = false;
     }
