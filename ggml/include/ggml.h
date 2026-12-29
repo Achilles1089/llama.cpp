@@ -2836,6 +2836,19 @@ extern "C" {
             struct ggml_tensor  * x,         // F32 [n_embd, 1]
             struct ggml_tensor  * ids);      // I32 [n_used, 1]
 
+    //   route_gate_up: gate_up with the routing inside, from the router's logits — softmax, the n_used best experts (value
+    //            descending, then index), their weights divided by max(sum, clamp). One packed F32 result:
+    //            h [n_ff*n_used] | w [n_used] | ids [n_used] (I32 bits)
+    GGML_API struct ggml_tensor * ggml_qwen4_moe_route_gate_up(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate_exps,
+            struct ggml_tensor  * up_exps,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * logits,    // F32 [n_expert, 1]
+            int                   n_used,
+            float                 clamp);
+
+    //   down_hc reads h, w and ids from the packed result when ids == NULL and w == NULL (h = the packed tensor)
     //   down_hc: y = sum_e w_e*(down_e h_e) + sig*(down_shexp h_sh), then the hyper-connection combine y*post_c + residual_c
     //            → [n_embd, hc, 1] F32
     GGML_API struct ggml_tensor * ggml_qwen4_moe_down_hc(

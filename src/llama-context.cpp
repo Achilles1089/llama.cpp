@@ -189,7 +189,7 @@ static bool qwen4_moe_step_supported(const llama_model & model) {
             return false;
         }
 
-        ggml_init_params ip = { 16*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
+        ggml_init_params ip = { 24*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
         ggml_context_ptr ctx { ggml_init(ip) };
         const int64_t n_embd = L.ffn_gate_exps->ne[0], n_ff = L.ffn_gate_exps->ne[1], n_used = model.hparams.n_expert_used(il);
 
@@ -200,7 +200,9 @@ static bool qwen4_moe_step_supported(const llama_model & model) {
         ggml_tensor * out = ggml_qwen4_moe_down_hc(ctx.get(), L.ffn_down_exps, h, ids, f32(n_used, 1), L.ffn_down_shexp,
                 f32(n_ff, 1), f32(1, 1), f32(n_embd, model.hparams.dsv4_hc_mult), f32(model.hparams.dsv4_hc_mult, 1));
 
-        if (!ggml_backend_dev_supports_op(dev, h) || !ggml_backend_dev_supports_op(dev, out)) {
+        ggml_tensor * hr = ggml_qwen4_moe_route_gate_up(ctx.get(), L.ffn_gate_exps, L.ffn_up_exps, f32(n_embd, 1), f32(L.ffn_gate_exps->ne[2], 1), (int) n_used, 6.103515625e-5f);
+
+        if (!ggml_backend_dev_supports_op(dev, hr) || !ggml_backend_dev_supports_op(dev, h) || !ggml_backend_dev_supports_op(dev, out)) {
             return false;
         }
     }

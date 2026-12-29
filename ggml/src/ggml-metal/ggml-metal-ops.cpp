@@ -2355,8 +2355,9 @@ int ggml_metal_op_qwen4_moe_step(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
     ggml_metal_encoder_t enc = ctx->enc;
 
-    const bool down = ggml_get_op_params_i32(op, 0) == 1;
-    const char * name = down ? "kernel_qwen4_moe_down_hc_q8_0" : "kernel_qwen4_moe_gate_up_q8_0";
+    const bool down  = ggml_get_op_params_i32(op, 0) == 1;
+    const bool route = ggml_get_op_params_i32(op, 0) == 2;
+    const char * name = down ? "kernel_qwen4_moe_down_hc_q8_0" : route ? "kernel_qwen4_moe_route_gate_up_q8_0" : "kernel_qwen4_moe_gate_up_q8_0";
 
     auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!pipeline.pipeline) {
@@ -2370,13 +2371,13 @@ int ggml_metal_op_qwen4_moe_step(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_kargs_qwen4_moe_step args = {
         /*.ne00  =*/ (int32_t) op->src[0]->ne[0],
-        /*.pad0  =*/ 0,
+        /*.clamp =*/ route ? ggml_get_op_params_f32(op, 2) : 0.0f,
         /*.nb_a1 =*/ op->src[0]->nb[1],
         /*.nb_a2 =*/ op->src[0]->nb[2],
         /*.nb_b1 =*/ b->nb[1],
         /*.nb_b2 =*/ b->nb[2],
-        /*.nb_r1 =*/ down ? op->src[7]->nb[1] : 0,
-        /*.nb_d1 =*/ op->nb[1],
+        /*.nb_r1 =*/ down ? op->src[7]->nb[1] : route ? (uint64_t) op->src[3]->ne[0] : 0,
+        /*.nb_d1 =*/ route ? op->src[0]->ne[1]*sizeof(float) : op->nb[1],
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -2391,6 +2392,9 @@ int ggml_metal_op_qwen4_moe_step(ggml_metal_op_t ctx, int idx) {
     if (down) {
         ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(9*8*sizeof(float), 16), 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, (int) (op->ne[0]/8), 1, 1, 32, nsg, 1);
+    } else if (route) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, (2*4*32 + 4)*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) (op->src[0]->ne[1]/4), 1, ggml_get_op_params_i32(op, 1), 32, nsg, 1);
     } else {
         ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*4*32*sizeof(float), 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, (int) (op->ne[0]/4), 1, (int) op->ne[1], 32, nsg, 1);

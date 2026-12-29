@@ -1419,12 +1419,12 @@ typedef struct {   // GGML_OP_QWEN4_POOL_STEP (Forge, 2026-12-28)
 
 typedef struct {   // GGML_OP_QWEN4_MOE_STEP (Forge, 2026-12-28, MOE_STEP_SPEC)
     int32_t  ne00;       // weight row length
-    int32_t  pad0;
+    float    clamp;      // route_gate_up: the floor of the weight sum
     uint64_t nb_a1;      // row stride of src0 (gate / down experts)
     uint64_t nb_a2;      // matrix stride of src0
     uint64_t nb_b1;      // row stride of the up experts / the shared down
     uint64_t nb_b2;      // matrix stride of the up experts
-    uint64_t nb_r1;      // stream stride of the residual
+    uint64_t nb_r1;      // stream stride of the residual (route_gate_up: the number of experts)
     uint64_t nb_d1;      // stream stride of the result
 } ggml_metal_kargs_qwen4_moe_step;
 

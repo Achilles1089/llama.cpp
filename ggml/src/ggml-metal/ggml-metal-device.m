@@ -2135,6 +2135,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
                 }
                 struct ggml_tensor * const * s = op->src;
+                if (ggml_get_op_params_i32(op, 0) == 2) {
+                    return s[1]->type == GGML_TYPE_Q8_0 && s[0]->ne[0] == 2048 && s[0]->ne[1] % 4 == 0 && s[0]->ne[2] <= 256 &&
+                        s[2]->nb[0] == 4 && s[3]->nb[0] == 4 && ggml_get_op_params_i32(op, 1) == 8;
+                }
                 if (ggml_get_op_params_i32(op, 0) == 0) {
                     return s[1]->type == GGML_TYPE_Q8_0 && s[2]->type == GGML_TYPE_F32 && s[3]->type == GGML_TYPE_I32 &&
                         s[0]->ne[0] == 2048 && s[0]->ne[1] % 4 == 0 && s[2]->nb[0] == 4 && s[3]->nb[0] == 4;

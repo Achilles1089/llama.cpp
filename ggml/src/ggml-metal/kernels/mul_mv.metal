@@ -3695,6 +3695,159 @@ kernel void kernel_qwen4_moe_gate_up_q8_0(
     }
 }
 
+// gate_up with the routing inside (2026-12-28): simdgroup 0 of every threadgroup picks its own slot's expert from the
+// router's logits (kernel_topk_moe_f32_r's softmax and rounds; the winner through simd_max / simd_min, the same total order),
+// and exactly one threadgroup (slot 7, rows 0-3) runs every round and writes the weights and ids. tools/moebench: 4 levels -> 3.
+kernel void kernel_qwen4_moe_route_gate_up_q8_0(
+        constant ggml_metal_kargs_qwen4_moe_step & args,
+        device const char  * wg,
+        device const char  * wu,
+        device const float * x,
+        device const float * logits,
+        device       float * dst,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short NPL    = 8;   // up to 256 experts
+    constexpr short n_used = 8;
+
+    const short ksg = sgitg%4;
+    const bool  up  = sgitg >= 4;
+    const int   r0  = tgpig.x*4;
+    const int   il  = tgpig.z;
+    const int   n_ff = args.nb_d1/sizeof(float);
+
+    threadgroup float * my   = shmem + (up ? 128 : 0);
+    threadgroup int   * pick = (threadgroup int *) (shmem + 256);
+
+    if (sgitg == 0) {
+        const int  n_expert = args.nb_r1;
+        const int  lane     = tiisg;
+        const bool writer   = il == n_used - 1 && r0 == 0;
+
+        device float   * weights_row = dst + n_ff*n_used;
+        device int32_t * ids_row     = (device int32_t *) (weights_row + n_used);
+
+        float wt[NPL];
+        FOR_UNROLL (short i = 0; i < NPL; ++i) {
+            const int   e = lane + 32*i;
+            const float v = e < n_expert ? logits[e] : -INFINITY;
+            wt[i] = isnan(v) ? -FLT_MAX : v;
+        }
+
+        float max_val = -INFINITY;
+        FOR_UNROLL (short i = 0; i < NPL; ++i) {
+            max_val = max(max_val, wt[i]);
+        }
+        max_val = simd_max(max_val);
+
+        float sum_val = 0.0f;
+        FOR_UNROLL (short i = 0; i < NPL; ++i) {
+            wt[i] = exp(wt[i] - max_val);
+            sum_val += wt[i];
+        }
+        sum_val = simd_sum(sum_val);
+
+        const float inv_sum = 1.0f / sum_val;
+        FOR_UNROLL (short i = 0; i < NPL; ++i) {
+            wt[i] *= inv_sum;
+        }
+
+        float out_w  = 0.0f;
+        float wt_sum = 0.0f;
+
+        int best_expert = -1;
+
+        for (int k = 0; k <= il; ++k) {
+            float best_val = -INFINITY;
+            best_expert = -1;
+
+            FOR_UNROLL (short i = 0; i < NPL; ++i) {
+                const int expert = lane + 32*i;
+                if (expert < n_expert && (wt[i] > best_val || (wt[i] == best_val && expert < best_expert))) {
+                    best_val    = wt[i];
+                    best_expert = expert;
+                }
+            }
+
+            const float g = simd_max(best_val);
+            best_expert = simd_min(best_val == g && best_expert >= 0 ? best_expert : INT_MAX);
+            best_val    = g;
+
+            FOR_UNROLL (short i = 0; i < NPL; ++i) {
+                if (lane + 32*i == best_expert) {
+                    wt[i] = -INFINITY;
+                }
+            }
+
+            if (lane == k) {
+                out_w = best_val;
+            }
+
+            if ((best_expert & 31) == lane) {
+                if (writer) {
+                    ids_row[k] = best_expert;
+                }
+                wt_sum += best_val;
+            }
+        }
+
+        if (writer) {
+            wt_sum = simd_sum(wt_sum);
+            wt_sum = max(wt_sum, args.clamp);
+            const float inv = 1.0f / wt_sum;
+            out_w *= inv;
+
+            if (lane < n_used) {
+                weights_row[lane] = out_w;
+            }
+        }
+
+        if (lane == 0) {
+            pick[0] = best_expert;
+        }
+    }
+
+    if (ksg == 0) {
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            my[32*r + tiisg] = 0.0f;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint64_t e = (uint64_t) pick[0];
+
+    float sumf[4] = { 0.f };
+    qwen4_moe_q8_dot<4, 4>(args.ne00, up ? args.nb_b1 : args.nb_a1, up ? wu + e*args.nb_b2 : wg + e*args.nb_a2, x, r0, tiisg, ksg, sumf);
+
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        sumf[r] = simd_sum(sumf[r]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            my[32*r + ksg] = sumf[r];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!up) {
+        const float x0 = simd_sum(shmem[      32*sgitg + tiisg]);
+        const float x1 = simd_sum(shmem[128 + 32*sgitg + tiisg]);
+
+        if (tiisg == 0) {
+            const float silu = x0 / (1.0f + exp(-x0));
+
+            dst[il*n_ff + r0 + sgitg] = silu*x1;
+        }
+    }
+}
+
 // simdgroups 0-7 = one routed expert each, 8 = the shared one, 8 rows a threadgroup, today's 2-simdgroup sum emulated in
 // one; simdgroup 0 then runs kernel_moe_reduce_f32, the shared gate's MUL, the ADD and kernel_dsv4_hc_post_nocomb
 kernel void kernel_qwen4_moe_down_hc_q8_0(

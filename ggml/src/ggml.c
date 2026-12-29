@@ -6772,6 +6772,33 @@ struct ggml_tensor * ggml_qwen4_moe_gate_up(
     return result;
 }
 
+struct ggml_tensor * ggml_qwen4_moe_route_gate_up(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate_exps,
+        struct ggml_tensor  * up_exps,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * logits,
+        int                   n_used,
+        float                 clamp) {
+    GGML_ASSERT(ggml_are_same_shape(gate_exps, up_exps) && gate_exps->type == up_exps->type);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == gate_exps->ne[0] && ggml_nrows(x) == 1);
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && ggml_nrows(logits) == 1 && logits->ne[0] == gate_exps->ne[2]);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, gate_exps->ne[1]*n_used + 2*n_used);
+
+    ggml_set_op_params_i32(result, 0, 2);
+    ggml_set_op_params_i32(result, 1, n_used);
+    ggml_set_op_params_f32(result, 2, clamp);
+
+    result->op     = GGML_OP_QWEN4_MOE_STEP;
+    result->src[0] = gate_exps;
+    result->src[1] = up_exps;
+    result->src[2] = x;
+    result->src[3] = logits;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_qwen4_moe_down_hc(
         struct ggml_context * ctx,
         struct ggml_tensor  * down_exps,
@@ -6783,7 +6810,20 @@ struct ggml_tensor * ggml_qwen4_moe_down_hc(
         struct ggml_tensor  * sig,
         struct ggml_tensor  * residual,
         struct ggml_tensor  * post) {
-    const int64_t n_ff = down_exps->ne[0], n_embd = down_exps->ne[1], n_used = ids->ne[0];
+    const int64_t n_ff = down_exps->ne[0], n_embd = down_exps->ne[1];
+
+    if (ids == NULL) {
+        // the packed result of route_gate_up: views of it (the metadata of one buffer range, no nodes that compute)
+        GGML_ASSERT(w == NULL && h->op == GGML_OP_QWEN4_MOE_STEP && ggml_get_op_params_i32(h, 0) == 2);
+        const int64_t nu = ggml_get_op_params_i32(h, 1);
+        struct ggml_tensor * packed = h;
+        h   = ggml_view_2d(ctx, packed, n_ff, nu, n_ff*sizeof(float), 0);
+        w   = ggml_view_1d(ctx, packed, nu, n_ff*nu*sizeof(float));
+        ids = ggml_view_1d(ctx, packed, nu, (n_ff*nu + nu)*sizeof(float));
+        ids->type = GGML_TYPE_I32;   // the same 4-byte cells
+    }
+
+    const int64_t n_used = ids->ne[0];
     GGML_ASSERT(down_shexp->type == down_exps->type && down_shexp->ne[0] == n_ff && down_shexp->ne[1] == n_embd);
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_nrows(ids) == 1);
     GGML_ASSERT(h->type        == GGML_TYPE_F32 && h->ne[0] == n_ff && h->ne[1] == n_used && ggml_nrows(h) == n_used && ggml_is_contiguous(h));

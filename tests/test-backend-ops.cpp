@@ -5598,17 +5598,18 @@ struct test_qwen4_moe_step : public test_case {
     const int64_t   n_ff;
     const int       n_mats;
     const int       n_used;
+    const bool      route;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, n_embd, n_ff, n_mats, n_used);
+        return VARS_TO_STR6(type, n_embd, n_ff, n_mats, n_used, route);
     }
 
     double max_nmse_err() override {
         return 5e-4;
     }
 
-    test_qwen4_moe_step(ggml_type type = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t n_ff = 512, int n_mats = 16, int n_used = 8)
-        : type(type), n_embd(n_embd), n_ff(n_ff), n_mats(n_mats), n_used(n_used) {}
+    test_qwen4_moe_step(ggml_type type = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t n_ff = 512, int n_mats = 16, int n_used = 8, bool route = false)
+        : type(type), n_embd(n_embd), n_ff(n_ff), n_mats(n_mats), n_used(n_used), route(route) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
@@ -5624,6 +5625,14 @@ struct test_qwen4_moe_step : public test_case {
         ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, 1);
         ggml_set_name(ids, "ids");
         ggml_tensor * sel  = ggml_view_2d(ctx, ids, n_used, 1, ids->nb[1], 0);
+
+        if (route) {
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_mats, 1);
+            ggml_tensor * packed = ggml_qwen4_moe_route_gate_up(ctx, gate, up, x, logits, n_used, 6.1e-5f);
+            ggml_tensor * outr   = ggml_qwen4_moe_down_hc(ctx, down, packed, nullptr, nullptr, ws, hs, sig, res, post);
+            ggml_set_name(outr, "out");
+            return outr;
+        }
 
         ggml_tensor * h   = ggml_qwen4_moe_gate_up(ctx, gate, up, x, sel);
         ggml_set_name(h, "h");
@@ -13010,6 +13019,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_qwen4_moe_step());
+    test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q8_0, 2048, 512, 16, 8, true));
+    test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q8_0, 2048, 512, 256, 8, true));
     test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q8_0, 2048, 512, 256));
     test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q8_0, 1024, 512));           // no Metal kernel: must be refused
     test_cases.emplace_back(new test_qwen4_moe_step(GGML_TYPE_Q8_0, 2048, 512, 16, 4));    // down_hc wants 8 experts

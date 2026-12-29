@@ -11753,6 +11753,40 @@ void ggml_compute_forward_qwen4_moe_step(
         ggml_tensor * dst) {
     std::vector<float> tmp(dst->src[0]->ne[0]);
 
+    if (ggml_get_op_params_i32(dst, 0) == 2) {
+        if (params->ith != 0) {
+            return;
+        }
+        const ggml_tensor * gate = dst->src[0];
+        const ggml_tensor * up   = dst->src[1];
+        const float * x      = (const float *) dst->src[2]->data;
+        const float * logits = (const float *) dst->src[3]->data;
+        const int     n_used = ggml_get_op_params_i32(dst, 1);
+        const float   clamp  = ggml_get_op_params_f32(dst, 2);
+        const int64_t n_ff = gate->ne[1], n_exp = gate->ne[2];
+        std::vector<float> p(n_exp);
+        float mx = -INFINITY, sum = 0.0f;
+        for (int64_t i = 0; i < n_exp; ++i) { mx = std::max(mx, logits[i]); }
+        for (int64_t i = 0; i < n_exp; ++i) { p[i] = expf(logits[i] - mx); sum += p[i]; }
+        float * out = (float *) dst->data;
+        float wsum = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            const int e = (int) (std::max_element(p.begin(), p.end()) - p.begin());
+            out[n_ff*n_used + k] = p[e]/sum;
+            ((int32_t *) out)[n_ff*n_used + n_used + k] = e;
+            wsum += p[e]/sum;
+            p[e] = -INFINITY;
+            for (int64_t i = 0; i < n_ff; ++i) {
+                const float g = qwen4_moe_dot(gate, i, e, x, tmp.data());
+                out[k*n_ff + i] = g/(1.0f + expf(-g))*qwen4_moe_dot(up, i, e, x, tmp.data());
+            }
+        }
+        for (int k = 0; k < n_used; ++k) {
+            out[n_ff*n_used + k] /= std::max(wsum, clamp);
+        }
+        return;
+    }
+
     if (ggml_get_op_params_i32(dst, 0) == 0) {
         const ggml_tensor * gate = dst->src[0];
         const ggml_tensor * up   = dst->src[1];

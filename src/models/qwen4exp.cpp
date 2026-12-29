@@ -572,6 +572,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_moe_step(
         ggml_build_forward_expand(gf, t);
     }
 
+    // THE ROUTED STEP (2026-12-28): the routing inside the merged gate/up — 3 dependent levels. QWEN4_MOE_ROUTE=0 = its own level
+    static const bool route_on = [] { const char * e = getenv("QWEN4_MOE_ROUTE"); return !(e && atoi(e) == 0); }();
+    if (route_on && logits->type == GGML_TYPE_F32 && n_expert <= 256) {
+        ggml_tensor * h_sh = ggml_swiglu_split(ctx0, g_sh, u_sh);
+        cb(h_sh, "ffn_swiglu", il);
+        ggml_build_forward_expand(gf, h_sh);
+        ggml_tensor * sig = ggml_sigmoid(ctx0, s_sh);
+        cb(sig, "shared_expert_gate_sigmoid", il);
+        ggml_build_forward_expand(gf, sig);
+
+        ggml_tensor * packed = ggml_qwen4_moe_route_gate_up(ctx0, L.ffn_gate_exps, L.ffn_up_exps, cur, logits, n_expert_used, 6.103515625e-5f);
+        cb(packed, "ffn_moe_route_gate_up_step", il);
+
+        ggml_tensor * out = ggml_qwen4_moe_down_hc(ctx0, L.ffn_down_exps, packed, nullptr, nullptr, L.ffn_down_shexp, h_sh, sig, residual, inject);
+        ggml_build_forward_expand(gf, out);
+
+        return out;
+    }
+
     // level 2: the routing (build_moe_ffn's nodes in its order, so TOPK_MOE matches), the shared expert's activations
     ggml_tensor * probs = ggml_soft_max(ctx0, logits);
     cb(probs, "ffn_moe_probs", il);
